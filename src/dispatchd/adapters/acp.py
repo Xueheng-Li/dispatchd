@@ -143,21 +143,27 @@ class AcpProfile:
         )
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> AcpProfile:
+    def from_mapping(cls, data: Mapping[str, Any], *, name_hint: str = "") -> AcpProfile:
+        profile_label = str(data.get("name") or name_hint or "<unnamed>").strip()
         raw_cmd = data.get("command")
-        if isinstance(raw_cmd, str):
-            cmd = tuple(shlex.split(raw_cmd))
-        elif isinstance(raw_cmd, (list, tuple)):
-            cmd = tuple(str(x) for x in raw_cmd if str(x))
+        if raw_cmd is not None:
+            if isinstance(raw_cmd, str):
+                cmd = tuple(shlex.split(raw_cmd))
+            elif isinstance(raw_cmd, (list, tuple)):
+                cmd = tuple(str(x).strip() for x in raw_cmd if str(x).strip())
+            else:
+                raise ValueError(f"ACP profile {profile_label!r}: field 'command' must be a string or list of strings")
+            if not cmd:
+                raise ValueError(f"ACP profile {profile_label!r}: field 'command' cannot be empty")
         else:
             preset_name = str(data.get("preset") or "").strip()
             if preset_name:
                 base = cls.preset(preset_name)
                 cmd = base.command
             else:
-                raise ValueError("ACP profile requires 'command' or 'preset'")
+                raise ValueError(f"ACP profile {profile_label!r} requires a non-empty 'command' or 'preset'")
         return cls(
-            name=str(data.get("name") or cmd[0]).strip(),
+            name=str(data.get("name") or name_hint or cmd[0]).strip(),
             command=cmd,
             default_model=(str(data["default_model"]).strip() or None) if data.get("default_model") else None,
             supports_load=bool(data.get("supports_load", True)),
@@ -172,10 +178,14 @@ class AcpProfile:
 
     @classmethod
     def from_yaml_file(cls, path: str | Path) -> AcpProfile:
-        raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
+        p = Path(path).expanduser()
+        raw = yaml.safe_load(p.read_text(encoding="utf-8"))
         if not isinstance(raw, Mapping):
-            raise ValueError(f"invalid ACP profile YAML: {path}")
-        return cls.from_mapping(raw)
+            raise ValueError(f"invalid ACP profile YAML ({p}): root document must be a mapping")
+        try:
+            return cls.from_mapping(raw, name_hint=p.stem)
+        except ValueError as exc:
+            raise ValueError(f"{p}: {exc}") from exc
 
 
 _BUILTIN_PRESETS: dict[str, AcpProfile] = {
@@ -433,8 +443,16 @@ class AcpRunner:
         return argv
 
     def _env(self) -> dict[str, str]:
-        drop = set(self.profile.guardrails.drop_env_keys)
-        env = {k: v for k, v in os.environ.items() if k not in drop and not k.startswith("DISPATCHD_SERVER_KEY")}
+        drop = set(self.profile.guardrails.drop_env_keys) | {
+            "DISPATCHD_ENV_FILE",
+            "HTTP_AGENT_API_KEY",
+        }
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in drop
+            and not k.startswith(("DISPATCHD_SERVER_", "DISPATCHD_WEBHOOK_"))
+        }
         env.update(self.profile.env)
         if self.cli_auth_file:
             env["DISPATCHD_CLI_AUTH_FILE"] = self.cli_auth_file
@@ -854,12 +872,9 @@ class AcpRunner:
             return
         tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         opts = [o for o in (params.get("options") or []) if isinstance(o, dict)]
-        allow_opt = next((o for o in opts if o.get("kind") == "allow_once"), None) or next(
-            (o for o in opts if str(o.get("kind") or "").startswith("allow")), None
-        )
-        deny_opt = next((o for o in opts if o.get("kind") == "reject_once"), None) or next(
-            (o for o in opts if str(o.get("kind") or "").startswith("reject")), None
-        )
+        # Strictly pick one-time permission options; never fall back to allow_always / reject_always.
+        allow_opt = next((o for o in opts if o.get("kind") == "allow_once"), None)
+        deny_opt = next((o for o in opts if o.get("kind") == "reject_once"), None)
         self._perm_waiting += 1
         ok, reason = False, ""
         try:

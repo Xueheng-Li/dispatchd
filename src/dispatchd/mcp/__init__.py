@@ -32,10 +32,16 @@ def build_core_mcp(
     *,
     owner_label: str | None = None,
     compact: bool = True,
+    strict_executor_tools: bool = False,
 ) -> tuple[ASGIApp, ASGIApp, contextlib.AbstractAsyncContextManager[None]]:
     """Build standalone supervisor & executor Streamable HTTP ASGI apps plus lifespan."""
     sup = build_core_supervisor_mcp(service, owner_label=owner_label, compact=compact)
-    exe = build_core_executor_mcp(service, owner_label=owner_label, compact=compact)
+    exe = build_core_executor_mcp(
+        service,
+        owner_label=owner_label,
+        compact=compact,
+        strict_tools=strict_executor_tools,
+    )
     sup.streamable_http_app()
     exe.streamable_http_app()
     managers = (sup.session_manager, exe.session_manager)

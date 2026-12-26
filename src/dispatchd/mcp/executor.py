@@ -334,8 +334,9 @@ def _build_full_executor_mcp(
 class CompactExecutorMCP(FastMCP):
     """4-tool compact executor MCP projection keeping every resident schema < 512 B."""
 
-    def __init__(self, full_mcp: FastMCP) -> None:
+    def __init__(self, full_mcp: FastMCP, *, strict_tools: bool = False) -> None:
         self._full = full_mcp
+        self._strict_tools = bool(strict_tools)
         super().__init__(
             name="dispatchd_executor",
             instructions=(
@@ -372,6 +373,11 @@ class CompactExecutorMCP(FastMCP):
         return out
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        if self._strict_tools and name not in EXEC_CORE_TOOLS:
+            return err_result(
+                "tool_not_allowed",
+                f"tool {name!r} is not on the 4-tool executor MCP surface; use dispatchd-cli instead",
+            )
         args = dict(arguments or {})
         args.pop("toolSummary", None)
         return await self._full.call_tool(name, args)
@@ -493,6 +499,7 @@ def build_core_executor_mcp(
     allowed_task_id: str | None = None,
     grant_checker: Callable[[str], None] | None = None,
     compact: bool = True,
+    strict_tools: bool = False,
 ) -> FastMCP:
     """Build the downstream executor MCP surface (defaults to 4-tool compact mode)."""
     full = _build_full_executor_mcp(
@@ -501,4 +508,4 @@ def build_core_executor_mcp(
         allowed_task_id=allowed_task_id,
         grant_checker=grant_checker,
     )
-    return CompactExecutorMCP(full) if compact else full
+    return CompactExecutorMCP(full, strict_tools=strict_tools) if compact else full

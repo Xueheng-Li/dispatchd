@@ -174,8 +174,9 @@ def scan_repo(
 
     git_commits_scanned = 0
     if check_git and (root / ".git").exists():
-        # Scan both commit metadata and full patch diffs so previously committed secrets cannot evade checks.
-        sep = "---DISPATCHD-COMMIT-SEP---"
+        # Scan both commit metadata and full patch diffs; use ASCII record-separator framing
+        # constructed dynamically so the delimiter never appears in this file's own source.
+        sep = chr(30) + "DISPATCHD_GIT_REC" + chr(31)
         proc = subprocess.run(
             [
                 "/usr/bin/git",
@@ -198,12 +199,16 @@ def scan_repo(
                 first_line = chunk.strip().splitlines()[0]
                 findings.extend(_scan_text(chunk, f"git:{first_line[:12]}", extra))
 
+    structural_cats = sorted({cat for cat, _rule, _pat in _STRUCTURAL_RULES})
+    active_cats = sorted(set(structural_cats) | set(extra))
     return {
         "ok": len(findings) == 0,
         "repo": str(root),
         "files_scanned": files_scanned,
         "git_commits_scanned": git_commits_scanned,
         "categories_checked": len(CATEGORIES),
+        "structural_categories_checked": len(structural_cats),
+        "active_categories_checked": len(active_cats),
         "extra_rule_categories": sorted(extra),
         "finding_count": len(findings),
         "findings": findings,

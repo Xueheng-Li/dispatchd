@@ -11,6 +11,7 @@ import contextlib
 import hmac
 import json
 import logging
+import urllib.parse
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -400,6 +401,59 @@ def create_core_router(
     return router
 
 
+class _MCPMountPathNormalizer:
+    """Normalize slashless MCP mount paths and validate browser Origin headers.
+
+    1. Appends a trailing slash to exact ``/mcp/supervisor`` and ``/mcp/executor``
+       paths (including under a non-empty ASGI ``root_path``) so POST requests
+       never hit a 307 redirect that could drop ``Authorization`` headers.
+    2. Blocks non-loopback ``Origin`` headers on MCP routes (DNS-rebinding /
+       browser CSRF mitigation) while allowing CLI/server clients that omit
+       ``Origin`` or send a loopback ``Origin``.
+    """
+
+    _EXACT_PREFIXES: frozenset[str] = frozenset({"/mcp/supervisor", "/mcp/executor"})
+    _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    @classmethod
+    def _is_allowed_origin(cls, origin: str) -> bool:
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
+        return (parsed.hostname or "").lower() in cls._LOOPBACK_HOSTS
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            root = str(scope.get("root_path") or "").rstrip("/")
+            rel = path[len(root) :] if (root and path.startswith(root)) else path
+            is_mcp = rel in self._EXACT_PREFIXES or rel.startswith(("/mcp/supervisor/", "/mcp/executor/"))
+            if is_mcp:
+                for k, v in scope.get("headers") or ():
+                    if k == b"origin":
+                        origin_str = v.decode("latin-1", errors="replace").strip()
+                        if origin_str and not self._is_allowed_origin(origin_str):
+                            resp = JSONResponse(
+                                {"error": {"code": "forbidden_origin", "message": "untrusted Origin header"}},
+                                status_code=403,
+                            )
+                            await resp(scope, receive, send)
+                            return
+            if rel in self._EXACT_PREFIXES:
+                scope = dict(scope)
+                scope["path"] = path + "/"
+                raw_path = scope.get("raw_path")
+                if isinstance(raw_path, (bytes, bytearray)) and not raw_path.endswith(b"/"):
+                    scope["raw_path"] = bytes(raw_path) + b"/"
+        await self.app(scope, receive, send)
+
+
 def create_core_app(
     service: Any,
     *,
@@ -408,6 +462,7 @@ def create_core_app(
     hooks: CoreRouterHooks | None = None,
     with_mcp: bool = False,
     with_cli: bool = True,
+    strict_executor_tools: bool = True,
     title: str = "dispatchd task server",
 ) -> Any:
     """Create a standalone headless FastAPI application wrapping CoreTaskService."""
@@ -416,7 +471,7 @@ def create_core_app(
     if with_mcp:
         from .mcp import build_core_mcp
 
-        sup_app, exe_app, mcp_lifespan = build_core_mcp(service)
+        sup_app, exe_app, mcp_lifespan = build_core_mcp(service, strict_executor_tools=strict_executor_tools)
     if with_cli:
         from .mcp.executor import CliExecHandler
 
@@ -447,5 +502,6 @@ def create_core_app(
         app.mount("/mcp/executor", exe_app)
     if cli_handler is not None and not authenticate:
         app.mount("/v1/cli", cli_handler.as_subapp())
+    inner: Any = _MCPMountPathNormalizer(app) if sup_app is not None or exe_app is not None else app
     key = server_key if server_key is not None else str(getattr(service.settings, "server_key", "") or "")
-    return CoreBearerAuth(app, key, cli_handler=cli_handler) if authenticate else app
+    return CoreBearerAuth(inner, key, cli_handler=cli_handler) if authenticate else inner

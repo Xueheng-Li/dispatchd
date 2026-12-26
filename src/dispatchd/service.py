@@ -344,6 +344,9 @@ class CoreTaskService(TaskQueue):
     # ── Lifecycle ──
     def _seed_approval_version(self, t: Task) -> None:
         max_ver = self._approval_versions.get(t.task_id, 0)
+        if isinstance(t.native, dict):
+            with contextlib.suppress(TypeError, ValueError):
+                max_ver = max(max_ver, int(t.native.get("gate_version") or 0))
         if isinstance(t.pending_approval, dict):
             with contextlib.suppress(TypeError, ValueError):
                 max_ver = max(max_ver, int(t.pending_approval.get("gate_version") or 0))
@@ -877,6 +880,9 @@ class CoreTaskService(TaskQueue):
         aid = f"ap-{uuid.uuid4().hex[:10]}"
         ver = self._approval_versions.get(t.task_id, 0) + 1
         self._approval_versions[t.task_id] = ver
+        if not isinstance(t.native, dict):
+            t.native = {}
+        t.native["gate_version"] = ver
         req = {
             "approval_id": aid,
             "command": self.scrub_text(command)[:500],
@@ -918,7 +924,6 @@ class CoreTaskService(TaskQueue):
         via: str = "api",
         version: int | None = None,
     ) -> dict[str, Any]:
-        del via
         t = self._get(task_id)
         if choice not in ("once", "deny"):
             raise TaskError("task_bad_request", "choice must be 'once' or 'deny'")
@@ -939,6 +944,16 @@ class CoreTaskService(TaskQueue):
         if t.status == "waiting_approval":
             t.status = "running"
         self._save(t)
+        self.store.append_audit({
+            "ts": time.time(),
+            "task_id": t.task_id,
+            "kind": "approval_resolution",
+            "approval_id": cur_aid,
+            "gate_version": cur_ver,
+            "choice": choice,
+            "via": str(via or "api"),
+            "actor": self._owner_label(),
+        })
         fut.set_result((choice, f"resolved by {self._owner_label()}"))
         self._emit(t, "approval_resolved")
         return {"ok": True, "task_id": t.task_id, "approval_id": cur_aid, "choice": choice}
@@ -1030,6 +1045,9 @@ class CoreTaskService(TaskQueue):
         qid = f"q-{uuid.uuid4().hex[:10]}"
         ver = self._approval_versions.get(t.task_id, 0) + 1
         self._approval_versions[t.task_id] = ver
+        if not isinstance(t.native, dict):
+            t.native = {}
+        t.native["gate_version"] = ver
         q = {
             "question_id": qid,
             "question": q_text,

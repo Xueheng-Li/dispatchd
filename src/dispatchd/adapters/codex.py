@@ -175,8 +175,16 @@ class CodexAppServerAdapter:
         return argv
 
     def _env(self) -> dict[str, str]:
-        drop = set(self.config.drop_env_keys)
-        env = {k: v for k, v in os.environ.items() if k not in drop and not k.startswith("DISPATCHD_SERVER_KEY")}
+        drop = set(self.config.drop_env_keys) | {
+            "DISPATCHD_ENV_FILE",
+            "HTTP_AGENT_API_KEY",
+        }
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in drop
+            and not k.startswith(("DISPATCHD_SERVER_", "DISPATCHD_WEBHOOK_"))
+        }
         env.update(self.config.extra_env)
         if self._mcp_token:
             env[KEY_ENV] = self._mcp_token

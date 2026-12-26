@@ -65,7 +65,10 @@ class TaskQueue:
     @property
     def max_scheduled(self) -> int:
         v = valid_max_scheduled(self.prefs.get("max_scheduled"))
-        return v if v is not None else MAX_SCHEDULED_DEFAULT
+        if v is not None:
+            return v
+        sv = valid_max_scheduled(getattr(self.settings, "max_scheduled", None))
+        return sv if sv is not None else MAX_SCHEDULED_DEFAULT
 
     @property
     def max_active(self) -> int:

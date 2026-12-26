@@ -1,0 +1,40 @@
+include LICENSE
+include README.md
+include README.zh-CN.md
+include SCOPE.md
+include CHANGELOG.md
+include pyproject.toml
+include .gitleaks.toml
+include docs/architecture.md
+include docs/deployment.md
+include templates/dispatchd.example.yaml
+include templates/approval_policy.example.yaml
+include templates/acp_agy_profile.yaml
+include templates/env.example
+include templates/launchd/io.dispatchd.server.plist
+include templates/launchd/run-dispatchd.sh
+include templates/systemd/dispatchd.service
+include examples/openclaw-mcp/README.md
+include examples/openclaw-mcp/openclaw.mcp.example.json
+include examples/openclaw-mcp/openclaw.mcp.example.yaml
+include examples/openclaw-mcp/verify_openclaw_mcp.py
+include examples/hermes-mcp/README.md
+include examples/hermes-mcp/hermes.config.example.yaml
+include examples/hermes-mcp/hermes.env.example
+include examples/hermes-mcp/butler_prompt_snippet.md
+include examples/hermes-mcp/verify_hermes_mcp.py
+include examples/chat-webhook-cards/README.md
+include examples/chat-webhook-cards/dispatchd.webhook.example.yaml
+include examples/chat-webhook-cards/bridge_server.py
+include examples/chat-webhook-cards/verify_webhook_cards.py
+include examples/acp-control-plane-demo/README.md
+include examples/acp-control-plane-demo/demo_compare.py
+include scripts/privacy_scan.py
+recursive-include tests *.py
+include src/dispatchd/py.typed
+
+global-exclude __pycache__ *.py[cod] .DS_Store .env .env.* *.db *.db-wal *.db-shm *.log
+prune .pytest_cache
+prune dist
+prune build
+prune tmp
