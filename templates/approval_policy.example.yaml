@@ -1,0 +1,38 @@
+# Example deterministic approval shortlist policy for dispatchd
+allow_write_in_workdir: true
+
+# Optional additional writable directories outside the task workdir
+allowed_write_roots: []
+
+# Paths that always require explicit human confirmation before writing
+protected_paths:
+  - ~/.ssh
+  - ~/.config/dispatchd
+
+# Safe read-only binaries permitted without confirmation (shell metacharacters still escalated)
+readonly_bins:
+  - ls
+  - cat
+  - head
+  - tail
+  - wc
+  - pwd
+  - echo
+  - printf
+  - grep
+  - rg
+  - ag
+  - stat
+  - file
+  - which
+  - uname
+
+# Additional non-readonly binaries trusted to run without confirmation (empty by default)
+allow_bins: []
+
+# Hard-deny regex rules (blocked even under bypassPermissions)
+deny_patterns:
+  - '(?:^|[;&|]\s*)(?:[\w./-]+/)?(?:sudo|su)\b'
+  - '\bgit\s+push\b[^\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror)\b|\s\+[^\s]+)'
+  - '\bcurl\b[^\n]*\|\s*(?:[\w./-]+/)?(?:ba|z|da)?sh\b'
+  - '\bwget\b[^\n]*\|\s*(?:[\w./-]+/)?(?:ba|z|da)?sh\b'

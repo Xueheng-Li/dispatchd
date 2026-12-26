@@ -1,0 +1,17 @@
+[Unit]
+Description=dispatchd Headless Multi-Agent Task Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/dispatchd serve --host 127.0.0.1 --port 8420 --config %h/.config/dispatchd/dispatchd.yaml
+Environment=DISPATCHD_DATA_DIR=%h/.local/share/dispatchd/tasks
+EnvironmentFile=-%h/.config/dispatchd/env
+# Exit code 75 signals a planned hot restart; systemd relaunches seamlessly.
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=25s
+
+[Install]
+WantedBy=default.target

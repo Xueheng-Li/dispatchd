@@ -1,0 +1,51 @@
+# Optional ACP profile template for Antigravity CLI (agy) with opt-in guardrails.
+# None of these guardrails or proxy settings are hardcoded into dispatchd's AcpRunner;
+# load this template explicitly via AcpProfile.from_yaml_file("templates/acp_agy_profile.yaml").
+#
+# To route outbound requests through a proxy, set the optional environment variable:
+#   export ACP_PROXY_URL="http://192.0.2.1:8080"
+
+name: agy-acp
+command:
+  - agy
+  - acp
+  - --cli_dir_name=dispatchd-acp
+default_model: gemini-2.5-pro
+supports_load: true
+supports_set_model: true
+log_file_flag: --log-file
+
+# Leave proxy_url unset to inherit optional ACP_PROXY_URL only when configured by the operator.
+proxy_url: null
+
+guardrails:
+  # Enforce request-review in an isolated settings directory so terminal defaults are untouched.
+  settings_dir: ~/.gemini/antigravity-cli/dispatchd-acp
+  settings_patch:
+    toolPermission: request-review
+
+  # Optional subscription-tier assertion on session/new and session/load _meta response.
+  require_meta_path:
+    - antigravity
+    - tier
+    - name
+
+  # Optional verification of the active model name written to the ACP log file.
+  verify_model_log_pattern: 'Switching model in session {session_id} to: (.+?)(?: \(enum: [^)]*\))?\s*$'
+  model_log_wait_seconds: 5.0
+
+  # Strip API keys from the child environment when enforcing subscription-only billing.
+  drop_env_keys:
+    - GEMINI_API_KEY
+    - GOOGLE_API_KEY
+    - GOOGLE_GENAI_USE_VERTEXAI
+    - GOOGLE_CLOUD_PROJECT
+    - GOOGLE_CLOUD_LOCATION
+    - GOOGLE_APPLICATION_CREDENTIALS
+    - OPENAI_API_KEY
+    - ANTHROPIC_API_KEY
+
+  no_proxy_hosts:
+    - 127.0.0.1
+    - localhost
+    - "::1"

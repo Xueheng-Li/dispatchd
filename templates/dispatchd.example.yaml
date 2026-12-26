@@ -1,0 +1,25 @@
+# Example dispatchd daemon configuration (neutral defaults, RFC 5737 examples)
+host: 127.0.0.1
+port: 8420
+max_active: 3
+max_scheduled: 2
+default_executor: acp
+owner_label: owner
+
+acp:
+  # Built-in presets: gemini, opencode, claude-agent-acp, codex-acp
+  default_preset: gemini
+
+approval_policy_file: approval_policy.example.yaml
+
+# Optional webhook notifications (HMAC-SHA256 signed via X-Dispatchd-Signature)
+notify:
+  kind: webhook  # webhook | slack | feishu | null
+  webhook_url: "https://192.0.2.1/hooks/dispatchd"
+  secret: ""     # Prefer setting DISPATCHD_WEBHOOK_SECRET in environment
+
+# Optional generic HTTP+SSE agent server
+http_agent:
+  base_url: "http://192.0.2.1:8080"
+  api_key_env: "HTTP_AGENT_API_KEY"
+  default_model: "default"
