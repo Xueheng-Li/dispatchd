@@ -5,13 +5,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 ExecStart=%h/.local/bin/dispatchd serve --host 127.0.0.1 --port 8420 --config %h/.config/dispatchd/dispatchd.yaml
 Environment=DISPATCHD_DATA_DIR=%h/.local/share/dispatchd/tasks
 EnvironmentFile=-%h/.config/dispatchd/env
-# Exit code 75 signals a planned hot restart; systemd relaunches seamlessly.
+# Exit code 75 signals a planned hot restart; systemd relaunches cleanly.
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=25s
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=default.target

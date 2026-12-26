@@ -5,16 +5,28 @@
   <key>Label</key>
   <string>io.dispatchd.server</string>
 
+  <!--
+    Recommended: install templates/launchd/run-dispatchd.sh to
+    ~/.local/bin/run-dispatchd.sh (chmod 755) so secrets stay in a 0600
+    ~/.config/dispatchd/env file rather than inside this plist.
+    Replace /Users/example with your home directory, or generate a host-ready
+    plist with the dispatchd service-template CLI command.
+  -->
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/env</string>
-    <string>dispatchd</string>
-    <string>serve</string>
-    <string>--host</string>
-    <string>127.0.0.1</string>
-    <string>--port</string>
-    <string>8420</string>
+    <string>/bin/sh</string>
+    <string>/Users/example/.local/bin/run-dispatchd.sh</string>
   </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/example/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>DISPATCHD_CONFIG</key>
+    <string>/Users/example/.config/dispatchd/dispatchd.yaml</string>
+    <key>DISPATCHD_DATA_DIR</key>
+    <string>/Users/example/.local/share/dispatchd/tasks</string>
+  </dict>
 
   <key>RunAtLoad</key>
   <true/>
@@ -25,6 +37,11 @@
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/example/Library/Logs/dispatchd/dispatchd.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/example/Library/Logs/dispatchd/dispatchd.stderr.log</string>
 
   <key>ExitTimeOut</key>
   <integer>25</integer>
