@@ -1,0 +1,16 @@
+# dispatchd config wired to the local Feishu/Slack approval card bridge
+host: 127.0.0.1
+port: 8420
+max_active: 3
+max_scheduled: 2
+default_executor: acp
+owner_label: owner
+
+acp:
+  default_preset: gemini
+
+notify:
+  kind: webhook
+  webhook_url: "http://127.0.0.1:8430/hooks/dispatchd"
+  # Set DISPATCHD_WEBHOOK_SECRET in your 0600 environment file
+  secret: ""

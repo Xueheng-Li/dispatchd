@@ -1,0 +1,9 @@
+# Merge into ~/.hermes/config.yaml
+mcp_servers:
+  dispatchd:
+    url: "http://127.0.0.1:8420/mcp/supervisor/"
+    headers:
+      Authorization: "Bearer ${DISPATCHD_SERVER_KEY}"
+    enabled: true
+    timeout: 120
+    connect_timeout: 30

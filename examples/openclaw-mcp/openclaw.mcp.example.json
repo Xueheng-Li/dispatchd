@@ -1,0 +1,13 @@
+{
+  "mcp": {
+    "servers": {
+      "dispatchd": {
+        "url": "http://127.0.0.1:8420/mcp/supervisor/",
+        "transport": "streamable-http",
+        "headers": {
+          "Authorization": "Bearer ${DISPATCHD_SERVER_KEY}"
+        }
+      }
+    }
+  }
+}
