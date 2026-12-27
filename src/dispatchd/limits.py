@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from . import _platform
+
 MAX_ACTIVE_RANGE = (1, 10)
 MAX_SCHEDULED_RANGE = (1, 5)
 MAX_SCHEDULED_DEFAULT = 2
@@ -58,11 +60,16 @@ def valid_retract_window(v: Any) -> int | None:
 
 
 def default_core_data_dir(environ: Mapping[str, str] | None = None) -> Path:
-    """Resolve neutral data directory via DISPATCHD_DATA_DIR or XDG_DATA_HOME."""
+    """Resolve neutral data directory via DISPATCHD_DATA_DIR, XDG_DATA_HOME, or OS local app dir."""
     env = os.environ if environ is None else environ
     raw = str(env.get("DISPATCHD_DATA_DIR") or "").strip()
     if raw:
         return Path(raw).expanduser()
     xdg = str(env.get("XDG_DATA_HOME") or "").strip()
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".local" / "share")
-    return base / "dispatchd" / "tasks"
+    if xdg:
+        return Path(xdg).expanduser() / "dispatchd" / "tasks"
+    if _platform.is_windows():
+        local_app = str(env.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app).expanduser() if local_app else (Path.home() / "AppData" / "Local")
+        return base / "dispatchd" / "tasks"
+    return Path.home() / ".local" / "share" / "dispatchd" / "tasks"

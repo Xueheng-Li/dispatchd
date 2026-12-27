@@ -1512,14 +1512,33 @@ class CoreTaskService(TaskQueue):
         t = self._get(task_id)
         entry = next((f for f in t.files if f.get("path") == path), None)
         if entry is None:
+            want_norm: str | None = None
+            try:
+                want_norm = os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+            except (OSError, RuntimeError, ValueError):
+                want_norm = None
+            if want_norm is not None:
+                for f in t.files:
+                    fp = f.get("path")
+                    if not fp:
+                        continue
+                    try:
+                        cand_norm = os.path.normcase(str(Path(str(fp)).expanduser().resolve(strict=False)))
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+                    if cand_norm == want_norm:
+                        entry = f
+                        break
+        if entry is None:
             raise TaskError("task_bad_request", "file is not registered on this task")
-        p = Path(path)
+        reg_path = str(entry["path"])
+        p = Path(reg_path)
         if p.suffix.lower() not in CORE_TEXT_EXTS:
             raise TaskError("task_bad_request", f"unsupported non-text file: {p.suffix or 'none'}")
-        raw = _safe_open_under_roots(path, self._file_roots(t))
+        raw = _safe_open_under_roots(reg_path, self._file_roots(t))
         truncated = len(raw) > CORE_FILE_MAX_BYTES
         content = raw[:CORE_FILE_MAX_BYTES].decode("utf-8", errors="ignore" if truncated else "replace")
-        return {"task_id": t.task_id, "path": path, "name": p.name, "content": content, "truncated": truncated}
+        return {"task_id": t.task_id, "path": reg_path, "name": p.name, "content": content, "truncated": truncated}
 
     # ── Terminal State Transition ──
     async def _finish(

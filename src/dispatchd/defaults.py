@@ -84,23 +84,28 @@ class CoreExecutorRouter:
 
     @classmethod
     def under(cls, path: str, root: str, *, strict: bool = False) -> bool:
-        r = cls.norm(root)
-        if path == r:
+        p = os.path.normcase(cls.norm(path))
+        r = os.path.normcase(cls.norm(root))
+        if p == r:
             return not strict
-        return path.startswith(r.rstrip(os.sep) + os.sep)
+        return p.startswith(r.rstrip(os.sep) + os.sep)
 
     @staticmethod
     def in_git_repo(path: str, home: str | None) -> bool:
-        p = path
+        p = os.path.normcase(path)
+        h = os.path.normcase(home) if home is not None else None
+        h_prefix = (h.rstrip(os.sep) + os.sep) if h is not None else None
+        raw = path
         while True:
-            if p in (home, os.sep, "") or (home is not None and not p.startswith(home.rstrip(os.sep) + os.sep)):
+            if p in (h, os.sep, "") or (h_prefix is not None and not p.startswith(h_prefix)):
                 return False
-            if os.path.exists(os.path.join(p, ".git")):
+            if os.path.exists(os.path.join(raw, ".git")):
                 return True
-            parent = os.path.dirname(p)
-            if parent == p:
+            parent = os.path.dirname(raw)
+            if parent == raw:
                 return False
-            p = parent
+            raw = parent
+            p = os.path.normcase(raw)
 
     @classmethod
     def abs_workdir(cls, workdir: Any) -> str | None:

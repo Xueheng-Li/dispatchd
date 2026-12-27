@@ -13,11 +13,11 @@ import os
 import sqlite3
 import threading
 import time
-import uuid
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from ._platform import atomic_write_private_text, chmod_private_path, ensure_private_dir
 from .limits import (
     default_core_data_dir,
     valid_max_active,
@@ -83,16 +83,7 @@ class CoreTaskExists(RuntimeError):
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(path.parent, 0o700)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:6]}.tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    atomic_write_private_text(path, text, fsync=True)
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
@@ -165,8 +156,11 @@ class _CoreLockedConn:
     def execute(self, sql: str, params: Any = ()) -> _LockedRows:
         with self.lock:
             cur = self._conn.execute(sql, params)
-            rows = cur.fetchall() if cur.description is not None else []
-            return _LockedRows(rows, rowcount=cur.rowcount)
+            try:
+                rows = cur.fetchall() if cur.description is not None else []
+                return _LockedRows(rows, rowcount=cur.rowcount)
+            finally:
+                cur.close()
 
     def executescript(self, sql: str) -> None:
         with self.lock:
@@ -189,9 +183,7 @@ class CoreJsonStateStore:
         prefs_codecs: Sequence[PrefsCodec] = (),
     ) -> None:
         self.root = Path(root).expanduser() if root is not None else default_core_data_dir()
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with contextlib.suppress(OSError):
-            os.chmod(self.root, 0o700)
+        ensure_private_dir(self.root)
         self._prefs_codecs = tuple(prefs_codecs)
         self._lock = threading.RLock()
 
@@ -260,7 +252,7 @@ class CoreJsonStateStore:
         line = json.dumps(record, ensure_ascii=False) + "\n"
         with self._lock:
             fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line)
 
     def load_audit(
@@ -312,14 +304,15 @@ class CoreJsonStateStore:
 
     def append_event(self, task_id: str, kind: str, payload: dict[str, Any]) -> None:
         path = self.task_dir(task_id) / "events.jsonl"
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_dir(path.parent)
         line = json.dumps(
             {"task_id": task_id, "ts": time.time(), "kind": kind, "payload": payload},
             ensure_ascii=False,
         )
-        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        with self._lock:
+            fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(line + "\n")
 
     def load_events(self, task_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
         path = self.task_dir(task_id) / "events.jsonl"
@@ -357,8 +350,7 @@ class CoreSqliteStateStore(CoreJsonStateStore):
             timeout=15.0,
         )
         try:
-            with contextlib.suppress(OSError):
-                os.chmod(self.db_file, 0o600)
+            chmod_private_path(self.db_file, 0o600)
             existing_cols = {str(r[1]) for r in raw.execute("PRAGMA table_info(tasks)").fetchall()}
             if existing_cols and existing_cols != CORE_TASKS_COLUMNS:
                 raise RuntimeError(

@@ -189,6 +189,7 @@ _RESUME_CLI_BY_RUNNER: dict[str, str] = {
     "codex": "codex resume",
     "gemini": "gemini --resume",
     "opencode": "opencode --session",
+    "codebuddy": "codebuddy --resume",
 }
 
 

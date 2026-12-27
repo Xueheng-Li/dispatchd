@@ -7,6 +7,7 @@ session/update, session/request_permission).
 Ships built-in zero-config presets for:
 - ``gemini``: ``gemini --acp``
 - ``opencode``: ``opencode acp``
+- ``codebuddy``: ``codebuddy --acp``
 - ``claude-agent-acp``: ``claude-agent-acp``
 - ``codex-acp``: ``codex-acp``
 
@@ -25,9 +26,6 @@ import logging
 import os
 import re
 import shlex
-import shutil
-import signal
-import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -36,6 +34,16 @@ from typing import Any
 
 import yaml
 
+from .._platform import (
+    WindowsJobObject,
+    atomic_write_private_text,
+    create_process_job,
+    is_windows,
+    resolve_executable,
+    split_command_string,
+    subprocess_creation_flags,
+    terminate_process,
+)
 from ..protocols import ApprovalDecision, ApprovalPolicy
 from ..stream_lines import (
     DEFAULT_MAX_STDERR_LINE_BYTES,
@@ -148,7 +156,7 @@ class AcpProfile:
         raw_cmd = data.get("command")
         if raw_cmd is not None:
             if isinstance(raw_cmd, str):
-                cmd = tuple(shlex.split(raw_cmd))
+                cmd = tuple(split_command_string(raw_cmd))
             elif isinstance(raw_cmd, (list, tuple)):
                 cmd = tuple(str(x).strip() for x in raw_cmd if str(x).strip())
             else:
@@ -191,6 +199,7 @@ class AcpProfile:
 _BUILTIN_PRESETS: dict[str, AcpProfile] = {
     "gemini": AcpProfile(name="gemini", command=("gemini", "--acp")),
     "opencode": AcpProfile(name="opencode", command=("opencode", "acp")),
+    "codebuddy": AcpProfile(name="codebuddy", command=("codebuddy", "--acp")),
     "claude-agent-acp": AcpProfile(name="claude-agent-acp", command=("claude-agent-acp",)),
     "codex-acp": AcpProfile(name="codex-acp", command=("codex-acp",)),
 }
@@ -265,64 +274,67 @@ def _tool_path(tc: Mapping[str, Any]) -> str:
     return ""
 
 
+def _tool_name(tc: Mapping[str, Any]) -> str:
+    direct = str(tc.get("name") or "").strip()
+    if direct:
+        return direct
+    meta = tc.get("_meta")
+    if isinstance(meta, Mapping):
+        tn = str(meta.get("toolName") or "").strip()
+        if tn:
+            return tn
+        for k, v in meta.items():
+            if isinstance(k, str) and k.endswith("/toolName") and isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
 def normalize_tool_call(tc: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     """Map a standard ACP ``toolCall`` payload into canonical tool name & arguments."""
     kind = str(tc.get("kind") or "").lower()
-    name = str(tc.get("name") or "")
+    raw_name = _tool_name(tc)
+    name = raw_name.lower()
     raw = _raw_tool_input(tc)
     path = _tool_path(tc)
-    if kind == "execute" or name in ("run_command", "bash", "shell", "execute_command", "terminal"):
+    if kind == "execute" or name in ("run_command", "bash", "shell", "execute_command", "terminal", "powershell", "cmd"):
         cmd = str(raw.get("CommandLine") or raw.get("command") or raw.get("cmd") or tc.get("title") or "")
         return "Bash", {
             "command": cmd,
             "description": str(raw.get("description") or raw.get("toolSummary") or ""),
             "cwd": raw.get("Cwd") or raw.get("cwd"),
         }
-    if kind == "delete" or name == "delete_file":
+    if kind == "delete" or name in ("delete_file", "delete", "remove_file"):
         return "Bash", {"command": f"rm -- {shlex.quote(path)}" if path else "rm", "description": "delete file"}
-    if kind == "move":
+    if kind == "move" or name in ("move_file", "rename_file"):
         src = str(raw.get("SourcePath") or raw.get("Source") or path)
         dst = str(raw.get("DestinationPath") or raw.get("Destination") or raw.get("TargetPath") or "")
         return "Bash", {"command": f"mv -- {shlex.quote(src)} {shlex.quote(dst)}", "description": "move file"}
-    if kind == "edit" or name in ("write_file", "write_to_file", "edit_file", "edit"):
-        tool = "Write" if name in ("write_file", "write_to_file") else "Edit"
+    if kind == "edit" or name in ("write_file", "write_to_file", "write", "edit_file", "edit", "multiedit", "notebookedit"):
+        tool = "Write" if name in ("write_file", "write_to_file", "write") else "Edit"
         return tool, {"file_path": path, **raw}
-    if kind == "read" or name in ("read_file", "view_file", "list_dir"):
+    if kind == "read" or name in ("read_file", "view_file", "read", "list_dir", "ls"):
         return "Read", {"file_path": path}
-    if kind == "search" or name in ("grep_search", "find_file", "glob"):
+    if kind == "search" or name in ("grep_search", "find_file", "glob", "grep"):
         return "Grep", {"pattern": str(raw.get("Query") or raw.get("Pattern") or raw.get("pattern") or ""), "path": path}
-    if kind == "fetch" or name in ("search_web", "web_fetch", "read_url_content"):
-        return ("WebSearch" if name == "search_web" else "WebFetch"), raw
-    return f"acp.{name or kind or 'tool'}", raw
+    if kind == "fetch" or name in ("search_web", "web_search", "websearch", "web_fetch", "webfetch", "read_url_content"):
+        return ("WebSearch" if name in ("search_web", "web_search", "websearch") else "WebFetch"), raw
+    return f"acp.{raw_name or kind or 'tool'}", raw
 
 
-async def _kill_pid(pid: int, grace: float = 5.0) -> None:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        pass
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.kill(pid, signal.SIGTERM)
-    end = time.monotonic() + grace
-    while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            pass
-        await asyncio.sleep(0.1)
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.kill(pid, signal.SIGKILL)
+async def _kill_pid(
+    pid: int,
+    grace: float = 5.0,
+    *,
+    proc: asyncio.subprocess.Process | None = None,
+    job: WindowsJobObject | None = None,
+) -> None:
+    await terminate_process(pid, proc=proc, job=job, grace=grace)
 
 
 def _apply_settings_patch(guardrails: AcpGuardrailConfig) -> None:
     if not guardrails.settings_dir or not guardrails.settings_patch:
         return
     d = Path(guardrails.settings_dir).expanduser()
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
     p = d / "settings.json"
     try:
         cur = json.loads(p.read_text(encoding="utf-8"))
@@ -335,16 +347,11 @@ def _apply_settings_patch(guardrails: AcpGuardrailConfig) -> None:
             cur[k] = v
             changed = True
     if changed:
-        fd, tmp_name = tempfile.mkstemp(dir=d, prefix=".settings.", suffix=".tmp")
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(cur, fh, ensure_ascii=False, indent=2)
-            os.replace(tmp_name, p)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
+        atomic_write_private_text(
+            p,
+            json.dumps(cur, ensure_ascii=False, indent=2),
+            prefix=".settings.",
+        )
 
 
 class AcpRunner:
@@ -407,6 +414,8 @@ class AcpRunner:
         self._errors: list[str] = []
         self._stop = "end_turn"
         self._usage: dict[str, Any] = {}
+        self.session_usage: dict[str, Any] = {}
+        self.config_options: list[Any] = []
         self._stderr_bytes = 0
         self.last_io_at = 0.0
         self.stdout_bytes = 0
@@ -414,6 +423,8 @@ class AcpRunner:
         self._stdout_error: Exception | None = None
         self._stdout_eof = False
         self._max_stdout_line_bytes: int | None = None
+        self._tool_calls: dict[str, dict[str, Any]] = {}
+        self._job: WindowsJobObject | None = None
 
     @property
     def pid(self) -> int | None:
@@ -429,15 +440,11 @@ class AcpRunner:
             and self._stdout_error is None
         )
 
-    def _resolved_argv(self) -> list[str]:
+    def _resolved_argv(self, *, env: Mapping[str, str] | None = None) -> list[str]:
         argv = list(self.profile.command)
         if not argv:
             raise RuntimeError("ACP profile command is empty")
-        exe = argv[0]
-        if not os.path.isabs(exe):
-            found = shutil.which(exe)
-            if found:
-                argv[0] = found
+        argv[0] = resolve_executable(argv[0], env=env)
         if self.log_path is not None and self.profile.log_file_flag:
             argv.append(f"{self.profile.log_file_flag}={self.log_path}")
         return argv
@@ -454,6 +461,9 @@ class AcpRunner:
             and not k.startswith(("DISPATCHD_SERVER_", "DISPATCHD_WEBHOOK_"))
         }
         env.update(self.profile.env)
+        if is_windows():
+            env.setdefault("PYTHONUTF8", "1")
+            env.setdefault("PYTHONIOENCODING", "utf-8")
         if self.cli_auth_file:
             env["DISPATCHD_CLI_AUTH_FILE"] = self.cli_auth_file
         if self.cli_task_id:
@@ -502,11 +512,11 @@ class AcpRunner:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                if "method" not in msg and "id" in msg:
+                if "method" not in msg and msg.get("id") is not None:
                     fut = self._pending.pop(msg["id"], None)
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
-                elif "id" in msg:
+                elif msg.get("id") is not None:
                     self._spawn(self._on_request(msg), f"acp-req-{msg.get('id')}")
                 else:
                     self._on_notification(msg)
@@ -583,16 +593,21 @@ class AcpRunner:
         self._stdout_eof = False
         if self.profile.guardrails.settings_dir and self.profile.guardrails.settings_patch:
             await asyncio.to_thread(_apply_settings_patch, self.profile.guardrails)
-        argv = self._resolved_argv()
-        self.proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=self.cwd,
-            env=self._env(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=DEFAULT_STREAM_LIMIT,
-        )
+        env = self._env()
+        argv = self._resolved_argv(env=env)
+        spawn_kwargs: dict[str, Any] = {
+            "cwd": self.cwd,
+            "env": env,
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "limit": DEFAULT_STREAM_LIMIT,
+        }
+        cflags = subprocess_creation_flags()
+        if cflags:
+            spawn_kwargs["creationflags"] = cflags
+        self.proc = await asyncio.create_subprocess_exec(*argv, **spawn_kwargs)
+        self._job = create_process_job(self.proc.pid)
         self._spawn(self._read_stdout(), f"acp-stdout-{self.profile.name}")
         self._spawn(self._read_stderr(), f"acp-stderr-{self.profile.name}")
         try:
@@ -792,10 +807,12 @@ class AcpRunner:
                 with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError):
                     await asyncio.wait_for(self.proc.wait(), 5.0)
         finally:
-            if pid and self.proc is not None and self.proc.returncode is None:
-                await _kill_pid(pid)
-                with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
-                    await asyncio.wait_for(self.proc.wait(), 2.0)
+            job = self._job
+            self._job = None
+            if pid and self.proc is not None and (self.proc.returncode is None or job is not None):
+                await _kill_pid(pid, proc=self.proc, job=job)
+            elif job is not None:
+                job.close()
             self.closed.set()
             cur_task = asyncio.current_task()
             to_cancel = [t for t in list(self._tasks) if t is not cur_task]
@@ -803,9 +820,59 @@ class AcpRunner:
                 t.cancel()
             if to_cancel:
                 await asyncio.gather(*to_cancel, return_exceptions=True)
+            if self.proc is not None and self.proc.returncode is not None:
+                transport = getattr(self.proc, "_transport", None)
+                if transport is not None and hasattr(transport, "close"):
+                    with contextlib.suppress(Exception):
+                        transport.close()
             self._q.put_nowait(None)
 
     # ── Incoming ACP Notifications & Permission Requests ──
+    @staticmethod
+    def _merge_tool_call_dict(base: Mapping[str, Any], delta: Mapping[str, Any]) -> dict[str, Any]:
+        out = dict(base)
+        for key in ("toolCallId", "kind", "name", "title", "locations"):
+            val = delta.get(key)
+            if val is None or val == "" or val == []:
+                continue
+            if key == "kind" and str(val).lower() == "other" and out.get("kind") not in (None, "", "other"):
+                continue
+            out[key] = val
+        if isinstance(delta.get("rawInput"), Mapping) and delta["rawInput"]:
+            merged_raw = dict(out.get("rawInput") or {}) if isinstance(out.get("rawInput"), Mapping) else {}
+            merged_raw.update(delta["rawInput"])
+            out["rawInput"] = merged_raw
+        if isinstance(delta.get("_meta"), Mapping) and delta["_meta"]:
+            merged_meta = dict(out.get("_meta") or {}) if isinstance(out.get("_meta"), Mapping) else {}
+            merged_meta.update(delta["_meta"])
+            out["_meta"] = merged_meta
+        for key, val in delta.items():
+            if key not in ("toolCallId", "kind", "name", "title", "locations", "rawInput", "_meta") and val is not None:
+                out[key] = val
+        return out
+
+    def _record_tool_call_update(self, update: dict[str, Any]) -> None:
+        tc_id = str(update.get("toolCallId") or "").strip()
+        if not tc_id:
+            return
+        status = str(update.get("status") or "").lower()
+        if status in ("completed", "failed", "cancelled"):
+            self._tool_calls.pop(tc_id, None)
+            return
+        self._tool_calls[tc_id] = self._merge_tool_call_dict(self._tool_calls.get(tc_id) or {}, update)
+        while len(self._tool_calls) > 256:
+            oldest = next(iter(self._tool_calls))
+            if oldest == tc_id:
+                break
+            self._tool_calls.pop(oldest, None)
+
+    def _merge_tool_call(self, tc: dict[str, Any]) -> dict[str, Any]:
+        tc_id = str(tc.get("toolCallId") or "").strip()
+        cached = self._tool_calls.get(tc_id) if tc_id else None
+        if not cached:
+            return tc
+        return self._merge_tool_call_dict(cached, tc)
+
     def _on_notification(self, msg: dict[str, Any]) -> None:
         if msg.get("method") != "session/update" or self._replaying:
             return
@@ -821,6 +888,15 @@ class AcpRunner:
             return
         if kind in ("tool_call", "tool_call_update"):
             self._flush_text()
+            self._record_tool_call_update(update)
+        if kind == "usage_update":
+            if isinstance(update.get("usage"), Mapping):
+                self.session_usage.update(update["usage"])
+            for field_name in ("used", "size", "cost"):
+                if field_name in update and update[field_name] is not None:
+                    self.session_usage[field_name] = update[field_name]
+        if kind == "config_option_update" and isinstance(update.get("configOptions"), list):
+            self.config_options = list(update["configOptions"])
         if kind in ("available_commands_update", "session_info_update", "agent_thought_chunk", "current_mode_update"):
             return
         self._q.put_nowait({"type": "acp", "update": update})
@@ -871,6 +947,7 @@ class AcpRunner:
             self._reply(rid, error=f"unsupported client method: {method}")
             return
         tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        tc = self._merge_tool_call(tc)
         opts = [o for o in (params.get("options") or []) if isinstance(o, dict)]
         # Strictly pick one-time permission options; never fall back to allow_always / reject_always.
         allow_opt = next((o for o in opts if o.get("kind") == "allow_once"), None)

@@ -122,11 +122,14 @@ _PIPE = re.compile(r"usage limit reached\|(\d{10,13})", re.I)
 _UNIT = re.compile(r"(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])", re.I)
 
 
-def _zone(name: str | None, default_tz: str = DEFAULT_TZ) -> ZoneInfo:
+def _zone(name: str | None, default_tz: str = DEFAULT_TZ) -> dt.tzinfo:
+    target = (name or default_tz or "UTC").strip()
+    if target.upper() in ("UTC", "GMT", "Z"):
+        return dt.timezone.utc
     try:
-        return ZoneInfo(name or default_tz)
+        return ZoneInfo(target)
     except (ZoneInfoNotFoundError, ValueError):
-        return ZoneInfo("UTC")
+        return dt.timezone.utc
 
 
 def _clock(m: re.Match[str], now: float, *, need_marker: bool, default_tz: str) -> float | None:

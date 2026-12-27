@@ -10,7 +10,6 @@ import os
 import re
 import secrets
 import shutil
-import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -21,6 +20,13 @@ from xml.sax.saxutils import escape as xml_escape
 
 import yaml
 
+from .._platform import (
+    check_private_file_permissions,
+    configure_stdio_utf8,
+    default_core_config_dir,
+    ensure_private_dir,
+    is_windows,
+)
 from ..adapters import (
     AcpProfile,
     AcpRunner,
@@ -37,7 +43,7 @@ from ..router import create_core_app
 from ..selfrestart import EXIT_CODE as RESTART_EXIT_CODE, SelfRestart, ShutdownWatchdog
 from ..service import CoreTaskService
 
-_BUILTIN_ACP_PRESETS: tuple[str, ...] = ("gemini", "opencode", "claude-agent-acp", "codex-acp")
+_BUILTIN_ACP_PRESETS: tuple[str, ...] = ("gemini", "opencode", "codebuddy", "claude-agent-acp", "codex-acp")
 _RESERVED_ADAPTER_NAMES: frozenset[str] = frozenset({"acp", "claude_code", "codex", "http", *_BUILTIN_ACP_PRESETS})
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\x00]")
@@ -57,20 +63,16 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def load_env_file(path: str | Path, *, environ: dict[str, str] | None = None) -> dict[str, str]:
-    """Safely parse a ``0600`` KEY=VALUE env file without executing shell code."""
+    """Safely parse a private KEY=VALUE env file without executing shell code."""
     p = Path(path).expanduser()
     if p.is_symlink():
         raise ValueError(f"refusing symlink env file: {p}")
     if not p.is_file():
         return {}
-    st = os.stat(p)
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise PermissionError(f"env file {p} must be owned by current user")
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        raise PermissionError(f"env file {p} permissions must be 0600 (no group/other access)")
+    check_private_file_permissions(p, label="env file")
     target = os.environ if environ is None else environ
     loaded: dict[str, str] = {}
-    for lineno, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw in enumerate(p.read_text(encoding="utf-8-sig").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -396,6 +398,7 @@ def _cmd_serve(ns: argparse.Namespace) -> int:
             await server.serve()
         finally:
             await sr.aclose()
+            _svc.store.close()
         if sr.exiting:
             return RESTART_EXIT_CODE
         if not server.started:
@@ -407,7 +410,7 @@ def _cmd_serve(ns: argparse.Namespace) -> int:
 
 def _cmd_init_config(ns: argparse.Namespace) -> int:
     dest = Path(ns.dir).expanduser()
-    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_private_dir(dest)
     cfg_path = dest / "dispatchd.yaml"
     pol_path = dest / "approval_policy.yaml"
     env_example_path = dest / "env.example"
@@ -420,16 +423,22 @@ def _cmd_init_config(ns: argparse.Namespace) -> int:
             "default_executor: acp\n"
             "owner_label: owner\n"
             "acp:\n"
+            "  # Built-in presets: gemini, opencode, codebuddy, claude-agent-acp, codex-acp\n"
             "  default_preset: gemini\n"
             "approval_policy_file: approval_policy.yaml\n",
             encoding="utf-8",
         )
     if not pol_path.exists() or ns.force:
+        protected_lines = ["  - ~/.ssh", "  - ~/.config/dispatchd"]
+        if is_windows():
+            dest_str = str(dest)
+            if dest_str not in ("~/.config/dispatchd",):
+                protected_lines.append(f"  - {json.dumps(dest_str)}")
         pol_path.write_text(
             "allow_write_in_workdir: true\n"
             "protected_paths:\n"
-            "  - ~/.ssh\n"
-            "  - ~/.config/dispatchd\n"
+            + "\n".join(protected_lines)
+            + "\n"
             "readonly_bins:\n"
             "  - ls\n"
             "  - cat\n"
@@ -441,7 +450,7 @@ def _cmd_init_config(ns: argparse.Namespace) -> int:
         )
     if not env_example_path.exists() or ns.force:
         env_example_path.write_text(
-            "# Copy to 'env' (chmod 600) and generate a random key before starting as a service.\n"
+            "# Copy to 'env' (chmod 600 on macOS/Linux; user-private ACL on Windows) and set a random key.\n"
             "DISPATCHD_SERVER_KEY=change-me-local-secret\n"
             "# Optional webhook signing secret (HMAC-SHA256):\n"
             "# DISPATCHD_WEBHOOK_SECRET=change-me-webhook-secret\n"
@@ -491,6 +500,11 @@ def _systemd_escape_env_value(value: str, *, allow_home_specifier: bool = False)
     return f'"{escaped}"' if any(ch.isspace() or ch in ('"', "\\") for ch in value) else escaped
 
 
+def _ps_single_quote(value: str) -> str:
+    _validate_no_control_chars("PowerShell argument", value)
+    return "'" + value.replace("'", "''") + "'"
+
+
 def render_service_template(
     platform: str,
     *,
@@ -502,7 +516,7 @@ def render_service_template(
     env_file: str | None = None,
     log_dir: str | None = None,
 ) -> str:
-    """Render a ready-to-install macOS launchd plist or Linux systemd user unit."""
+    """Render a ready-to-install macOS launchd plist, Linux systemd unit, or Windows PowerShell installer."""
     plat = platform.strip().lower()
     _validate_no_control_chars("host", host)
     if not host.strip() or any(ch.isspace() for ch in host):
@@ -613,7 +627,142 @@ def render_service_template(
             "</dict>\n"
             "</plist>\n"
         )
-    raise ValueError(f"unsupported platform {platform!r}; expected 'launchd' or 'systemd'")
+    if plat == "windows":
+        detected = (
+            binary
+            or (shutil.which("dispatchd.exe") if is_windows() else None)
+            or (shutil.which("dispatchd") if is_windows() else None)
+            or (str(Path(sys.executable).parent / "dispatchd.exe") if is_windows() else "dispatchd.exe")
+        )
+        cfg_expr = (
+            _ps_single_quote(config_path)
+            if config_path is not None
+            else '(Join-Path $env:LOCALAPPDATA "dispatchd\\config\\dispatchd.yaml")'
+        )
+        data_expr = (
+            _ps_single_quote(data_dir)
+            if data_dir is not None
+            else '(Join-Path $env:LOCALAPPDATA "dispatchd\\tasks")'
+        )
+        env_expr = (
+            _ps_single_quote(env_file)
+            if env_file is not None
+            else '(Join-Path $env:LOCALAPPDATA "dispatchd\\config\\env")'
+        )
+        log_expr = (
+            _ps_single_quote(log_dir)
+            if log_dir is not None
+            else '(Join-Path $env:LOCALAPPDATA "dispatchd\\logs")'
+        )
+        bin_expr = _ps_single_quote(detected)
+        host_expr = _ps_single_quote(host)
+        return (
+            "#requires -Version 5.1\n"
+            "<#\n"
+            ".SYNOPSIS\n"
+            "  Install, run, or uninstall the dispatchd background Task Scheduler service on Windows.\n"
+            "  Supports exit-code 75 planned hot restarts via a lightweight user-level PowerShell supervisor.\n"
+            "#>\n"
+            "[CmdletBinding()]\n"
+            "param(\n"
+            "    [switch]$Uninstall,\n"
+            "    [switch]$RunForeground,\n"
+            "    [string]$TaskName = 'dispatchd'\n"
+            ")\n"
+            "\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$Binary = {bin_expr}\n"
+            f"$BindHost = {host_expr}\n"
+            f"$Port = {port_int}\n"
+            f"$ConfigPath = {cfg_expr}\n"
+            f"$DataDir = {data_expr}\n"
+            f"$EnvFile = {env_expr}\n"
+            f"$LogDir = {log_expr}\n"
+            "$ServiceRoot = Join-Path $env:LOCALAPPDATA 'dispatchd'\n"
+            "$RunnerScript = Join-Path $ServiceRoot 'run-dispatchd.ps1'\n"
+            "\n"
+            "if ($Uninstall) {\n"
+            "    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue\n"
+            "    Write-Output \"Unregistered scheduled task '$TaskName'.\"\n"
+            "    exit 0\n"
+            "}\n"
+            "\n"
+            "New-Item -ItemType Directory -Force -Path $ServiceRoot | Out-Null\n"
+            "New-Item -ItemType Directory -Force -Path $DataDir | Out-Null\n"
+            "New-Item -ItemType Directory -Force -Path $LogDir | Out-Null\n"
+            "\n"
+            "$runnerContent = @'\n"
+            "#requires -Version 5.1\n"
+            "param(\n"
+            "    [Parameter(Mandatory=$true)][string]$Binary,\n"
+            "    [Parameter(Mandatory=$true)][string]$BindHost,\n"
+            "    [Parameter(Mandatory=$true)][int]$Port,\n"
+            "    [string]$ConfigPath = '',\n"
+            "    [Parameter(Mandatory=$true)][string]$DataDir,\n"
+            "    [string]$EnvFile = '',\n"
+            "    [Parameter(Mandatory=$true)][string]$LogDir\n"
+            ")\n"
+            "$ErrorActionPreference = 'Stop'\n"
+            "$env:PYTHONUTF8 = '1'\n"
+            "$env:PYTHONIOENCODING = 'utf-8'\n"
+            "$env:DISPATCHD_DATA_DIR = $DataDir\n"
+            "$stdoutLog = Join-Path $LogDir 'dispatchd.stdout.log'\n"
+            "$stderrLog = Join-Path $LogDir 'dispatchd.stderr.log'\n"
+            "$backoff = 2\n"
+            "function Quote-WinArg([string]$Value) {\n"
+            "    if ($null -eq $Value -or $Value -eq '') { return '\"\"' }\n"
+            "    if ($Value -notmatch '[\\s\"]') { return $Value }\n"
+            "    $esc = ($Value -replace '(\\\\*)\\\"', '$1$1\\\\\"') -replace '(\\\\+)$', '$1$1'\n"
+            "    return '\"' + $esc + '\"'\n"
+            "}\n"
+            "while ($true) {\n"
+            "    $argsList = @('serve', '--host', $BindHost, '--port', \"$Port\")\n"
+            "    if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath)) { $argsList += @('--config', $ConfigPath) }\n"
+            "    if ($EnvFile -and (Test-Path -LiteralPath $EnvFile)) { $argsList += @('--env-file', $EnvFile) }\n"
+            "    $quotedArgs = ($argsList | ForEach-Object { Quote-WinArg $_ }) -join ' '\n"
+            "    $proc = Start-Process -FilePath $Binary -ArgumentList $quotedArgs -NoNewWindow -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog\n"
+            "    $null = $proc.Handle\n"
+            "    $proc.WaitForExit()\n"
+            "    $code = $proc.ExitCode\n"
+            "    $proc.Dispose()\n"
+            "    if ($null -ne $code -and $code -eq 0) { break }\n"
+            "    if ($null -ne $code -and $code -eq 75) { $backoff = 2; Start-Sleep -Seconds 2; continue }\n"
+            "    Start-Sleep -Seconds $backoff\n"
+            "    $backoff = [Math]::Min($backoff * 2, 30)\n"
+            "}\n"
+            "'@\n"
+            "Set-Content -LiteralPath $RunnerScript -Value $runnerContent -Encoding UTF8\n"
+            "\n"
+            "if ($RunForeground) {\n"
+            "    & $RunnerScript -Binary $Binary -BindHost $BindHost -Port $Port -ConfigPath $ConfigPath -DataDir $DataDir -EnvFile $EnvFile -LogDir $LogDir\n"
+            "    exit $LASTEXITCODE\n"
+            "}\n"
+            "\n"
+            "function Quote-TaskArg([string]$Value) {\n"
+            "    if ($null -eq $Value -or $Value -eq '') { return '\"\"' }\n"
+            "    $esc = ($Value -replace '(\\\\*)\\\"', '$1$1\\\\\"') -replace '(\\\\+)$', '$1$1'\n"
+            "    return '\"' + $esc + '\"'\n"
+            "}\n"
+            "$taskArgs = @(\n"
+            "    '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',\n"
+            "    '-File', (Quote-TaskArg $RunnerScript),\n"
+            "    '-Binary', (Quote-TaskArg $Binary),\n"
+            "    '-BindHost', (Quote-TaskArg $BindHost),\n"
+            "    '-Port', \"$Port\",\n"
+            "    '-ConfigPath', (Quote-TaskArg $ConfigPath),\n"
+            "    '-DataDir', (Quote-TaskArg $DataDir),\n"
+            "    '-EnvFile', (Quote-TaskArg $EnvFile),\n"
+            "    '-LogDir', (Quote-TaskArg $LogDir)\n"
+            ") -join ' '\n"
+            "\n"
+            "$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs\n"
+            "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n"
+            "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Seconds 0)\n"
+            "Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description 'dispatchd Headless Multi-Agent Task Control Plane' -Force | Out-Null\n"
+            "Start-ScheduledTask -TaskName $TaskName\n"
+            "Write-Output \"Registered and started Windows Scheduled Task '$TaskName' (runner: $RunnerScript).\"\n"
+        )
+    raise ValueError(f"unsupported platform {platform!r}; expected 'launchd', 'systemd', or 'windows'")
 
 
 def _cmd_service_template(ns: argparse.Namespace) -> int:
@@ -630,7 +779,8 @@ def _cmd_service_template(ns: argparse.Namespace) -> int:
     if ns.output:
         out = Path(ns.output).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(rendered, encoding="utf-8")
+        out_encoding = "utf-8-sig" if ns.platform == "windows" else "utf-8"
+        out.write_text(rendered, encoding=out_encoding)
         print(json.dumps({"ok": True, "platform": ns.platform, "output": str(out)}, indent=2))
     else:
         print(rendered, end="")
@@ -681,11 +831,11 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--log-level", default="info")
 
     pi = sub.add_parser("init-config", help="Write starter configuration files")
-    pi.add_argument("--dir", default=str(Path.home() / ".config" / "dispatchd"))
+    pi.add_argument("--dir", default=str(default_core_config_dir()))
     pi.add_argument("--force", action="store_true")
 
-    pt = sub.add_parser("service-template", help="Render a macOS launchd or Linux systemd service unit")
-    pt.add_argument("--platform", choices=("launchd", "systemd"), required=True)
+    pt = sub.add_parser("service-template", help="Render a macOS launchd, Linux systemd, or Windows Task Scheduler script")
+    pt.add_argument("--platform", choices=("launchd", "systemd", "windows"), required=True)
     pt.add_argument("--binary", default=None, help="Path to dispatchd executable or launcher script")
     pt.add_argument("--host", default="127.0.0.1")
     pt.add_argument("--port", type=int, default=8420)
@@ -739,6 +889,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio_utf8()
     ns = build_parser().parse_args(argv)
     if ns.cmd == "serve":
         return _cmd_serve(ns)

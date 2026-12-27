@@ -7,15 +7,16 @@ import contextlib
 import json
 import logging
 import os
-import re
 import shlex
-import shutil
+import subprocess
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .._platform import WindowsJobObject, create_process_job, is_windows, resolve_executable, subprocess_creation_flags
+from ..approval import _cmd_head, unwrap_shell_command
 from ..protocols import ApprovalDecision, ApprovalPolicy
 from ..stream_lines import (
     DEFAULT_MAX_STDERR_LINE_BYTES,
@@ -57,25 +58,17 @@ class CodexConfig:
     def resolved_binary(self) -> str:
         raw = self.binary or os.environ.get("DISPATCHD_CODEX_BIN", "").strip()
         if raw:
-            return raw
-        found = shutil.which("codex")
-        if found:
-            return found
-        return "codex"
+            return resolve_executable(raw)
+        return resolve_executable("codex")
 
 
 def strip_shell(cmd: str) -> str:
-    """Unwrap ``/bin/sh -lc '<cmd>'`` wrappers for deterministic approval inspection."""
+    """Unwrap safe outer POSIX (``sh -lc``) or Windows (``cmd /c``, ``powershell -Command``) wrappers."""
     s = (cmd or "").strip()
-    m = re.match(r"^(?:/bin/|/usr/bin/)?(?:zsh|bash|sh)\s+-l?c\s+(.*)$", s, re.S)
-    if not m:
-        return s
-    rest = m.group(1).strip()
-    try:
-        parts = shlex.split(rest)
-    except ValueError:
-        return rest
-    return parts[0] if len(parts) == 1 else rest
+    inner, kind = unwrap_shell_command(s, for_readonly=True)
+    if kind in ("posix", "cmd", "powershell"):
+        return inner
+    return s
 
 
 def turn_policy(mode: str) -> tuple[str, dict[str, Any], str]:
@@ -146,6 +139,7 @@ class CodexAppServerAdapter:
         self._stdout_error: Exception | None = None
         self._stdout_eof = False
         self._max_stdout_line_bytes: int | None = None
+        self._job: WindowsJobObject | None = None
 
     @property
     def pid(self) -> int | None:
@@ -186,6 +180,9 @@ class CodexAppServerAdapter:
             and not k.startswith(("DISPATCHD_SERVER_", "DISPATCHD_WEBHOOK_"))
         }
         env.update(self.config.extra_env)
+        if is_windows():
+            env.setdefault("PYTHONUTF8", "1")
+            env.setdefault("PYTHONIOENCODING", "utf-8")
         if self._mcp_token:
             env[KEY_ENV] = self._mcp_token
         if self.cli_auth_file:
@@ -315,15 +312,19 @@ class CodexAppServerAdapter:
     async def connect(self) -> dict[str, Any]:
         self._stdout_error = None
         self._stdout_eof = False
-        self.proc = await asyncio.create_subprocess_exec(
-            *self._argv(),
-            cwd=self.cwd,
-            env=self._env(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=DEFAULT_STREAM_LIMIT,
-        )
+        spawn_kwargs: dict[str, Any] = {
+            "cwd": self.cwd,
+            "env": self._env(),
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "limit": DEFAULT_STREAM_LIMIT,
+        }
+        cflags = subprocess_creation_flags()
+        if cflags:
+            spawn_kwargs["creationflags"] = cflags
+        self.proc = await asyncio.create_subprocess_exec(*self._argv(), **spawn_kwargs)
+        self._job = create_process_job(self.proc.pid)
         self._spawn(self._read_stdout(), "codex-stdout")
         self._spawn(self._read_stderr(), "codex-stderr")
         try:
@@ -435,10 +436,12 @@ class CodexAppServerAdapter:
                 with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError):
                     await asyncio.wait_for(self.proc.wait(), 5.0)
         finally:
-            if pid and self.proc is not None and self.proc.returncode is None:
-                await _kill_pid(pid)
-                with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
-                    await asyncio.wait_for(self.proc.wait(), 2.0)
+            job = self._job
+            self._job = None
+            if pid and self.proc is not None and (self.proc.returncode is None or job is not None):
+                await _kill_pid(pid, proc=self.proc, job=job)
+            elif job is not None:
+                job.close()
             self.closed.set()
             cur_task = asyncio.current_task()
             to_cancel = [t for t in list(self._tasks) if t is not cur_task]
@@ -446,6 +449,11 @@ class CodexAppServerAdapter:
                 t.cancel()
             if to_cancel:
                 await asyncio.gather(*to_cancel, return_exceptions=True)
+            if self.proc is not None and self.proc.returncode is not None:
+                transport = getattr(self.proc, "_transport", None)
+                if transport is not None and hasattr(transport, "close"):
+                    with contextlib.suppress(Exception):
+                        transport.close()
             self._q.put_nowait(None)
 
     def _on_notification(self, msg: dict[str, Any]) -> None:
@@ -541,14 +549,18 @@ class CodexAppServerAdapter:
             if meth == "item/commandExecution/requestApproval":
                 raw = p.get("command")
                 if isinstance(raw, list):
+                    cmd_parts = [str(x) for x in raw]
+                    head = _cmd_head(cmd_parts[0]) if cmd_parts else ""
                     if (
-                        len(raw) == 3
-                        and Path(str(raw[0])).name in ("sh", "bash", "zsh", "dash")
-                        and str(raw[1]) in ("-c", "-lc")
+                        len(cmd_parts) == 3
+                        and head in ("sh", "bash", "zsh", "dash")
+                        and cmd_parts[1] in ("-c", "-lc")
                     ):
-                        cmd = str(raw[2])
+                        cmd = cmd_parts[2]
+                    elif head in ("cmd", "powershell", "pwsh"):
+                        cmd = subprocess.list2cmdline(cmd_parts)
                     else:
-                        cmd = shlex.join(str(x) for x in raw)
+                        cmd = subprocess.list2cmdline(cmd_parts) if is_windows() else shlex.join(cmd_parts)
                 else:
                     cmd = str(raw or "")
                 if not cmd:

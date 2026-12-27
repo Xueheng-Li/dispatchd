@@ -238,6 +238,14 @@ def _drop_none(d: dict[str, Any]) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    pass
     parser = build_parser()
     ns = parser.parse_args(argv)
 

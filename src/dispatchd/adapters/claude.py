@@ -7,14 +7,13 @@ import contextlib
 import json
 import logging
 import os
-import shutil
-import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .._platform import atomic_write_private_text, resolve_executable
 from ..protocols import ApprovalDecision, ApprovalPolicy
 from .acp import _kill_pid
 
@@ -57,32 +56,17 @@ class ClaudeCodeConfig:
     def resolved_binary(self) -> str:
         raw = self.binary or os.environ.get("DISPATCHD_CLAUDE_BIN", "").strip()
         if raw:
-            return raw
-        found = shutil.which("claude")
-        if found:
-            return found
-        return "claude"
+            return resolve_executable(raw)
+        return resolve_executable("claude")
 
 
 def write_mcp_config(path: Path, server_name: str, url: str, key: str = "") -> str:
     """Atomically write a 0600 MCP config JSON file, refusing symlinks."""
     if path.is_symlink():
         raise ValueError(f"refusing to write MCP config to symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(path.parent, 0o700)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     cfg = {"mcpServers": {server_name: {"type": "http", "url": url, "headers": headers}}}
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".mcp.", suffix=".tmp")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh)
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
+    atomic_write_private_text(path, json.dumps(cfg), prefix=".mcp.", chmod_parent=True)
     return str(path)
 
 

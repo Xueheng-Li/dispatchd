@@ -14,15 +14,14 @@ import contextlib
 import json
 import logging
 import os
-import signal
 import socket
-import tempfile
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ._platform import atomic_replace, atomic_write_private_text, request_self_terminate
 from .limits import default_core_data_dir
 from .models import ACTIVE
 
@@ -199,30 +198,17 @@ class LivenessWatchdog:
 
 def write_restart_request(path: Path, reason: str = "", *, wait_idle: bool = False) -> None:
     """Atomically write a 0600 restart request file (rejecting symlinks)."""
-    if path.is_symlink():
-        raise OSError(f"refusing to write symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            os.fchmod(fh.fileno(), 0o600)
-            clean_reason = str(reason or "").strip()[:300]
-            if wait_idle:
-                payload = {
-                    "wait_idle": True,
-                    "mode": "drain",
-                    "reason": clean_reason or "drain restart requested",
-                }
-                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            else:
-                fh.write((clean_reason or "hot restart requested") + "\n")
-            fh.flush()
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+    clean_reason = str(reason or "").strip()[:300]
+    if wait_idle:
+        payload = {
+            "wait_idle": True,
+            "mode": "drain",
+            "reason": clean_reason or "drain restart requested",
+        }
+        content = json.dumps(payload, ensure_ascii=False) + "\n"
+    else:
+        content = (clean_reason or "hot restart requested") + "\n"
+    atomic_write_private_text(path, content, reject_symlink=True)
 
 
 def parse_request_file(path: Path) -> tuple[str, bool]:
@@ -283,7 +269,7 @@ class SelfRestart:
             else max(0.0, float(hot_grace))
         )
         self.ask_after = ask_after
-        self.kill = kill or (lambda: os.kill(os.getpid(), signal.SIGTERM))
+        self.kill = kill or request_self_terminate
         self.port = port
         self.health_timeout = health_timeout
         self.on_unhealthy: Callable[[], None] | None = None
@@ -381,22 +367,13 @@ class SelfRestart:
             "at": time.time(),
             "hot": not bool(self.wait_idle),
         }
-        tmp_name = ""
         try:
-            self.marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=self.marker.parent,
-                prefix=f".{self.marker.name}.",
-                suffix=".tmp",
+            atomic_write_private_text(
+                self.marker,
+                json.dumps(data, ensure_ascii=False),
+                reject_symlink=True,
             )
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(data, ensure_ascii=False))
-            os.replace(tmp_name, self.marker)
         except OSError:
-            if tmp_name:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name)
             logger.warning("failed writing restart marker %s", self.marker, exc_info=True)
 
     def check(self, now: float | None = None) -> bool:
@@ -438,7 +415,7 @@ class SelfRestart:
         try:
             if self.marker.is_symlink() or not self.marker.is_file():
                 return False
-            self.marker.replace(claimed)
+            atomic_replace(self.marker, claimed)
             try:
                 if claimed.is_symlink() or not claimed.is_file():
                     return False

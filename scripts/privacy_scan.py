@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -177,9 +178,10 @@ def scan_repo(
         # Scan both commit metadata and full patch diffs; use ASCII record-separator framing
         # constructed dynamically so the delimiter never appears in this file's own source.
         sep = chr(30) + "DISPATCHD_GIT_REC" + chr(31)
+        git_bin = shutil.which("git") or "git"
         proc = subprocess.run(
             [
-                "/usr/bin/git",
+                git_bin,
                 "-C",
                 str(root),
                 "log",
@@ -190,6 +192,8 @@ def scan_repo(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
