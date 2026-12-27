@@ -60,8 +60,9 @@ def test_cross_platform_service_templates_valid_and_rendered(tmp_path: Path) -> 
     assert parsed_static["ExitTimeOut"] == 25
 
     wrapper = REPO / "templates" / "launchd" / "run-dispatchd.sh"
-    chk = subprocess.run(["/bin/sh", "-n", str(wrapper)], capture_output=True, text=True, check=False)
-    assert chk.returncode == 0, chk.stderr
+    if os.name != "nt":
+        chk = subprocess.run(["/bin/sh", "-n", str(wrapper)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
 
     static_systemd = (REPO / "templates" / "systemd" / "dispatchd.service").read_text(encoding="utf-8")
     assert "Restart=on-failure" in static_systemd
@@ -108,16 +109,18 @@ def test_p0_1_p1_10_p1_12_p1_13_p1_14_p1_15_p1_16_p1_20_packaging_config_and_env
     deps = pyproject["project"]["dependencies"]
     assert "mcp>=1.8,<2" in deps
 
-    # P1-10: Safe 0600 env file loader refuses group/world-readable files and loads 0600 cleanly
+    # P1-10: Safe env file loader refuses loose permissions on POSIX and loads cleanly on all platforms
     bad_env = tmp_path / "loose.env"
     bad_env.write_text("DISPATCHD_SERVER_KEY=loose-key\n", encoding="utf-8")
-    os.chmod(bad_env, 0o644)
-    with pytest.raises(PermissionError):
-        load_env_file(bad_env, environ={})
+    if os.name != "nt":
+        os.chmod(bad_env, 0o644)
+        with pytest.raises(PermissionError):
+            load_env_file(bad_env, environ={})
 
     good_env = tmp_path / "strict.env"
     good_env.write_text("# comment\nDISPATCHD_SERVER_KEY='example'\n", encoding="utf-8")
-    os.chmod(good_env, 0o600)
+    if os.name != "nt":
+        os.chmod(good_env, 0o600)
     target_env: dict[str, str] = {}
     loaded = load_env_file(good_env, environ=target_env)
     assert loaded["DISPATCHD_SERVER_KEY"] == "example"
@@ -485,7 +488,8 @@ def test_real_serve_subprocess_health_and_exit_75_hot_restart(tmp_path: Path) ->
     data_dir = tmp_path / "serve-data"
     env_file = tmp_path / "serve.env"
     env_file.write_text("DISPATCHD_SERVER_KEY=serve-subproc-key\n", encoding="utf-8")
-    os.chmod(env_file, 0o600)
+    if os.name != "nt":
+        os.chmod(env_file, 0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISPATCHD_")}
     proc = subprocess.Popen(
         [

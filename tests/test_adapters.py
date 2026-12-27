@@ -80,8 +80,9 @@ def test_claude_adapter_config_and_0600_mcp_file(tmp_path: Path) -> None:
     mcp_path = tmp_path / "mcp" / "exec.json"
     written = write_mcp_config(mcp_path, "dispatchd_exec", "http://127.0.0.1:8420/mcp/executor/", "tok-123")
     assert Path(written).is_file()
-    mode = stat.S_IMODE(os.stat(mcp_path).st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        mode = stat.S_IMODE(os.stat(mcp_path).st_mode)
+        assert mode == 0o600
     data = json.loads(mcp_path.read_text(encoding="utf-8"))
     assert data["mcpServers"]["dispatchd_exec"]["headers"]["Authorization"] == "Bearer tok-123"
 
@@ -98,9 +99,16 @@ async def test_codex_app_server_adapter_e2e(tmp_path: Path) -> None:
     # Build a thin executable wrapper that runs FAKE_CODEX_APP_SERVER with python
     script = tmp_path / "fake_codex.py"
     script.write_text(FAKE_CODEX_APP_SERVER, encoding="utf-8")
-    wrapper = tmp_path / "codex"
-    wrapper.write_text(f"#!{sys.executable}\nimport runpy, sys\nrunpy.run_path({str(script)!r}, run_name='__main__')\n", encoding="utf-8")
-    wrapper.chmod(0o755)
+    if os.name == "nt":
+        wrapper = tmp_path / "codex.cmd"
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" -u "{script}" %*\r\n', encoding="utf-8")
+    else:
+        wrapper = tmp_path / "codex"
+        wrapper.write_text(
+            f"#!{sys.executable}\nimport runpy, sys\nrunpy.run_path({str(script)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
 
     adapter = CodexAppServerAdapter(
         cwd=str(tmp_path),

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -66,28 +69,31 @@ def test_scanner_catches_synthetic_leaks_across_all_eight_categories(tmp_path: P
 
 
 def test_scanner_check_git_catches_deleted_secret_in_commit_diff(tmp_path: Path) -> None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable not available on PATH")
     scanner = _load_scanner()
     repo = tmp_path / "hist_repo"
     repo.mkdir()
-    subprocess.run(["/usr/bin/git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
     subprocess.run(
-        ["/usr/bin/git", "-C", str(repo), "config", "user.name", "Test Bot"],
+        [git_bin, "-C", str(repo), "config", "user.name", "Test Bot"],
         check=True,
         capture_output=True,
     )
     subprocess.run(
-        ["/usr/bin/git", "-C", str(repo), "config", "user.email", "bot@example.invalid"],
+        [git_bin, "-C", str(repo), "config", "user.email", "bot@example.invalid"],
         check=True,
         capture_output=True,
     )
     f = repo / "leak.txt"
     f.write_text("internal=" + "192.168." + "88.9\n", encoding="utf-8")
-    subprocess.run(["/usr/bin/git", "-C", str(repo), "add", "leak.txt"], check=True, capture_output=True)
-    subprocess.run(["/usr/bin/git", "-C", str(repo), "commit", "-m", "add"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "add", "leak.txt"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "commit", "-m", "add"], check=True, capture_output=True)
     # Delete the leaked file in a second commit; --check-git must still catch it in git patch history.
     f.unlink()
-    subprocess.run(["/usr/bin/git", "-C", str(repo), "rm", "leak.txt"], check=True, capture_output=True)
-    subprocess.run(["/usr/bin/git", "-C", str(repo), "commit", "-m", "remove"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "rm", "leak.txt"], check=True, capture_output=True)
+    subprocess.run([git_bin, "-C", str(repo), "commit", "-m", "remove"], check=True, capture_output=True)
 
     rep_work = scanner.scan_repo(repo, check_git=False)
     assert rep_work["ok"] is True

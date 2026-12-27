@@ -35,10 +35,9 @@ from dispatchd.mcp.executor import CliExecHandler
 from dispatchd.trace import TraceBook
 
 
-def _write_exec(path: Path, body: str) -> Path:
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return path
+def _write_exec_cmd(path: Path, body: str) -> tuple[str, ...]:
+    path.write_text(body, encoding="utf-8")
+    return (sys.executable, "-u", str(path))
 
 
 async def _wait_until(pred, *, timeout: float = 5.0) -> None:
@@ -52,7 +51,7 @@ async def _wait_until(pred, *, timeout: float = 5.0) -> None:
 # ── P0-2: CoreTaskService + AcpRunner terminates cleanly on result & propagates is_error
 @pytest.mark.asyncio
 async def test_p0_2_core_service_with_acp_runner_completes_and_fails_on_is_error(tmp_path: Path) -> None:
-    fake_acp = _write_exec(
+    fake_acp_cmd = _write_exec_cmd(
         tmp_path / "fake_acp_e2e.py",
         """
 import json, sys
@@ -85,7 +84,7 @@ for raw in sys.stdin:
             send({"id": rid, "result": {"stopReason": "end_turn"}})
 """,
     )
-    profile = AcpProfile(name="fake-e2e", command=(str(fake_acp),), supports_set_model=False)
+    profile = AcpProfile(name="fake-e2e", command=fake_acp_cmd, supports_set_model=False)
     ws = tmp_path / "ws"
     ws.mkdir()
     svc = CoreTaskService(
@@ -275,7 +274,7 @@ async def test_p1_3_steer_before_ready_and_error_preserves_queue(tmp_path: Path)
 # ── P1-4: AcpRunner cleans up subprocess on connect failure
 @pytest.mark.asyncio
 async def test_p1_4_acp_connect_failure_terminates_child(tmp_path: Path) -> None:
-    bad_acp = _write_exec(
+    bad_acp_cmd = _write_exec_cmd(
         tmp_path / "bad_acp.py",
         """
 import json, sys, time
@@ -287,7 +286,7 @@ for raw in sys.stdin:
         time.sleep(30)
 """,
     )
-    runner = AcpRunner(cwd=str(tmp_path), profile=AcpProfile(name="bad", command=(str(bad_acp),)))
+    runner = AcpRunner(cwd=str(tmp_path), profile=AcpProfile(name="bad", command=bad_acp_cmd))
     with pytest.raises(RuntimeError, match="ACP initialize failed"):
         await runner.connect()
     assert runner.closed.is_set()
@@ -404,13 +403,18 @@ def test_p1_8_claude_env_scrub_and_symlink_safe_mcp_config(tmp_path: Path, monke
     target = tmp_path / "outside.json"
     target.write_text("keep", encoding="utf-8")
     link = tmp_path / "mcp.json"
-    link.symlink_to(target)
-    with pytest.raises(ValueError, match="symlink"):
-        write_mcp_config(link, "exec", "http://127.0.0.1:8420/mcp/executor/", "secret")
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pass  # Windows without Developer Mode / SeCreateSymbolicLinkPrivilege
+    else:
+        with pytest.raises(ValueError, match="symlink"):
+            write_mcp_config(link, "exec", "http://127.0.0.1:8420/mcp/executor/", "secret")
 
     real_path = tmp_path / "safe_mcp.json"
     write_mcp_config(real_path, "exec", "http://127.0.0.1:8420/mcp/executor/", "secret")
-    assert stat.S_IMODE(real_path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(real_path.stat().st_mode) == 0o600
 
     # Verify build_options explicitly clears DISPATCHD_SERVER_KEY when claude_agent_sdk is available
     ad = ClaudeCodeAdapter(cwd=str(tmp_path))

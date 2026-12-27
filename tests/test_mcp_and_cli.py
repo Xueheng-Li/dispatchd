@@ -96,7 +96,8 @@ async def test_executor_4_tool_mcp_schema_budget_and_cli_exec_auth(tmp_path: Pat
         tid = created["task_id"]
         svc.tasks[tid].status = "running"
         token, auth_path = svc.issue_cli_token(tid)
-        assert stat.S_IMODE(os.stat(auth_path).st_mode) == 0o600
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(auth_path).st_mode) == 0o600
 
         # Per-task scoped executor MCP blocks wrong task_id
         scoped = build_core_executor_mcp(svc, allowed_task_id=tid)
