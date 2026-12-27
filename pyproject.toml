@@ -19,6 +19,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -34,6 +35,7 @@ dependencies = [
     "mcp>=1.8,<2",
     "pydantic>=2.7",
     "pyyaml>=6.0",
+    "tzdata>=2024.1; sys_platform == 'win32'",
     "uvicorn>=0.30",
 ]
 

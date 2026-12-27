@@ -26,13 +26,26 @@ readonly_bins:
   - file
   - which
   - uname
+  - dir
+  - type
+  - findstr
+  - get-childitem
+  - get-content
+  - get-location
+  - select-string
+  - test-path
+  - write-output
 
 # Additional non-readonly binaries trusted to run without confirmation (empty by default)
 allow_bins: []
 
-# Hard-deny regex rules (blocked even under bypassPermissions)
+# Hard-deny regex rules (blocked even under bypassPermissions; Windows elevation,
+# disk formatting, irm/iwr|iex, and root/system deletes are also enforced structurally)
 deny_patterns:
-  - '(?:^|[;&|]\s*)(?:[\w./-]+/)?(?:sudo|su)\b'
-  - '\bgit\s+push\b[^\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror)\b|\s\+[^\s]+)'
-  - '\bcurl\b[^\n]*\|\s*(?:[\w./-]+/)?(?:ba|z|da)?sh\b'
-  - '\bwget\b[^\n]*\|\s*(?:[\w./-]+/)?(?:ba|z|da)?sh\b'
+  - '(?:^|[;&|\r\n]\s*)(?:[\w.:/\\-]+[/\\])?(?:sudo|su)(?:\.exe)?\b'
+  - '\bgit(?:\.exe)?\s+push\b[^\r\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|-[A-Za-z]*f[A-Za-z]*)\b|\s\+[^\s]+)'
+  - '\bcurl(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
+  - '\bwget(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
+  - '\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
+  - '\b(?:iex|invoke-expression)\b[^\r\n]*(?:\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b|\.downloadstring\s*\()'
+  - '\.downloadstring\s*\([^\r\n]*\|\s*(?:(?:&|\.)\s+)*(?:iex|invoke-expression)\b'

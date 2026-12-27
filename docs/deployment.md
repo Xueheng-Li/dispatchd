@@ -1,10 +1,11 @@
-# Cross-Platform Deployment Guide (macOS & Linux)
+# Cross-Platform Deployment Guide (macOS, Linux & Windows)
 
-`dispatchd` runs as a loopback-only headless user daemon on both macOS
-(`launchd`) and Linux (`systemd --user`). Both service templates handle
-**exit code `75`** planned hot restarts cleanly, and `dispatchd serve` natively
-loads a `0600` environment file via `--env-file` / `DISPATCHD_ENV_FILE` without
-requiring shell sourcing or a source checkout.
+`dispatchd` runs as a loopback-only headless user daemon on macOS (`launchd`),
+Linux (`systemd --user`), and native Windows (Python `3.11+`, PowerShell
+supervisor + Windows Task Scheduler — no WSL required). All three platform
+templates handle **exit code `75`** planned hot restarts cleanly, and
+`dispatchd serve` natively loads an environment file via `--env-file` /
+`DISPATCHD_ENV_FILE` without requiring shell sourcing or a source checkout.
 
 ## 1. Install `dispatchd` and Initialize Config
 
@@ -105,16 +106,87 @@ loginctl enable-linger "$USER"
 touch ~/.local/share/dispatchd/tasks/restart-request
 ```
 
-## 4. Security & Operational Checklist
+## 4. Windows (Native Python 3.11+ & Task Scheduler)
+
+`dispatchd` runs natively on Windows without WSL. Default directories stay under
+`%LOCALAPPDATA%\dispatchd\` (non-roaming local storage outside OneDrive sync
+folders):
+
+- Config & env file: `%LOCALAPPDATA%\dispatchd\config\`
+- SQLite WAL ledger & task artifacts: `%LOCALAPPDATA%\dispatchd\tasks\`
+- Daemon logs: `%LOCALAPPDATA%\dispatchd\logs\`
+
+### Step-by-Step Setup (PowerShell, No Admin Privileges Required)
+
+1. Install `dispatchd` and initialize starter config files (supports built-in
+   `gemini`, `opencode`, `codebuddy`, `claude-agent-acp`, and `codex-acp`
+   presets, resolving `.exe`/`.cmd`/`.bat` shims via `PATHEXT`):
+
+```powershell
+pip install dispatchd
+dispatchd init-config
+```
+
+2. Create the private `env` file (without overwriting an existing secret) and
+   restrict its NTFS ACL to the current user:
+
+```powershell
+$envPath = Join-Path $env:LOCALAPPDATA "dispatchd\config\env"
+if (-not (Test-Path -LiteralPath $envPath)) {
+    $key = python -c "import secrets; print(secrets.token_urlsafe(32))"
+    Set-Content -LiteralPath $envPath -Value "DISPATCHD_SERVER_KEY=$key" -Encoding UTF8
+    icacls $envPath /inheritance:r /grant:r "${env:USERNAME}:(R,W)" | Out-Null
+}
+```
+
+3. Generate and run the Windows Task Scheduler installer script (installs
+   `%LOCALAPPDATA%\dispatchd\run-dispatchd.ps1` with exit-code `75` hot-restart
+   relaunch and registers a user-level logon task):
+
+```powershell
+$installer = Join-Path $env:LOCALAPPDATA "dispatchd\install-dispatchd-task.ps1"
+dispatchd service-template --platform windows -o $installer
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+To run the supervisor in the current console instead of registering a Scheduled
+Task:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -RunForeground
+```
+
+4. Verify health and trigger a planned hot restart (exit code `75`, relaunched
+   within 2 seconds by `run-dispatchd.ps1`):
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8420/health
+New-Item -ItemType File -Force (Join-Path $env:LOCALAPPDATA "dispatchd\tasks\restart-request") | Out-Null
+```
+
+5. Uninstall the Scheduled Task when no longer needed:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Uninstall
+```
+
+Static reference files are also included under `templates/windows/run-dispatchd.ps1`
+and `templates/windows/dispatchd-task.xml`.
+
+## 5. Security & Operational Checklist
 
 - **Bind loopback only (`127.0.0.1`)**: Never expose `dispatchd` directly on
   `0.0.0.0` without TLS termination and reverse-proxy access controls.
-- **Protect secrets (`0600`)**: Keep `~/.config/dispatchd/env` and SQLite data
-  directories readable only by the owning user (`UMask=0077`).
+- **Protect secrets (`0600` / NTFS ACL)**: On macOS/Linux, keep
+  `~/.config/dispatchd/env` and SQLite data directories readable only by the
+  owning user (`UMask=0077`). On Windows, store secrets under
+  `%LOCALAPPDATA%\dispatchd\config\env` with user-private NTFS permissions.
 - **Keep SQLite out of cloud sync folders**: Store `DISPATCHD_DATA_DIR` on a
-  local filesystem (default `~/.local/share/dispatchd/tasks`), never inside a
-  live file-sync folder. Back up `dispatchd.db` periodically using SQLite
-  online backup (`sqlite3 dispatchd.db ".backup ..."`).
+  local filesystem (default `~/.local/share/dispatchd/tasks` on POSIX or
+  `%LOCALAPPDATA%\dispatchd\tasks` on Windows), never inside a live file-sync
+  folder (such as iCloud Drive, OneDrive, or Synology Drive). Back up
+  `dispatchd.db` periodically using SQLite online backup
+  (`sqlite3 dispatchd.db ".backup ..."`).
 - **Optional outbound proxy**: `dispatchd` never hardcodes a default proxy. Set
   `ACP_PROXY_URL` only when your ACP CLI needs an explicit proxy (`NO_PROXY`
   always preserves loopback `127.0.0.1`, `localhost`, `::1`); when unset,

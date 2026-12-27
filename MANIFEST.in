@@ -14,6 +14,8 @@ include templates/env.example
 include templates/launchd/io.dispatchd.server.plist
 include templates/launchd/run-dispatchd.sh
 include templates/systemd/dispatchd.service
+include templates/windows/run-dispatchd.ps1
+include templates/windows/dispatchd-task.xml
 include examples/openclaw-mcp/README.md
 include examples/openclaw-mcp/openclaw.mcp.example.json
 include examples/openclaw-mcp/openclaw.mcp.example.yaml

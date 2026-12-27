@@ -19,12 +19,13 @@ reliability**:
   approval/question gates.
 - 🔌 **Standard ACP first**: Zero-configuration `AcpRunner` speaking standard
   Agent Client Protocol (stdio JSON-RPC 2.0) with built-in presets for Gemini
-  CLI (`gemini --acp`), OpenCode (`opencode acp`), `claude-agent-acp`, and
-  `codex-acp`, plus native adapters for Claude Code SDK, Codex `app-server`,
-  and generic HTTP+SSE agents.
-- 🛡️ **Deterministic approval gate**: Shell-tokenized command and workspace
-  write checks driven by YAML policy, without OS sandbox lock-in or LLM
-  guessing.
+  CLI (`gemini --acp`), OpenCode (`opencode acp`), CodeBuddy (`codebuddy --acp`),
+  `claude-agent-acp`, and `codex-acp`, plus native adapters for Claude Code SDK,
+  Codex `app-server`, and generic HTTP+SSE agents.
+- 🛡️ **Deterministic approval gate**: Cross-platform shell-tokenized command
+  (POSIX `sh`/`bash`/`zsh` plus native Windows `powershell`/`pwsh`/`cmd /c`)
+  and workspace write checks driven by YAML policy, without OS sandbox lock-in
+  or LLM guessing.
 - 🧰 **Compact dual-sided MCP + CLI**: Upstream supervisor MCP compacted to
   **9 primitives + 1 discovery tool** (every tool schema `< 512 B`); downstream
   executor MCP locked to **4 safety-boundary tools**, with low-frequency
@@ -40,7 +41,7 @@ reliability**:
 
 ## 📦 Installation & One-Command Start
 
-Requires Python `3.11+` on macOS or Linux.
+Requires Python `3.11+` on **macOS, Linux, or native Windows** (no WSL required).
 
 ```bash
 pip install dispatchd
@@ -58,13 +59,22 @@ pip install -e ".[dev]"
 ### ⚡ One-Command Local Startup
 
 Make sure the external agent CLI you plan to dispatch to (for example `gemini`,
-`opencode`, `claude-agent-acp`, `codex-acp`, `claude`, or `codex`) is
-installed and authenticated on your machine. Start the daemon immediately with
-zero required configuration (generates an ephemeral local Bearer key on stderr
-if `DISPATCHD_SERVER_KEY` is unset):
+`opencode`, `codebuddy`, `claude-agent-acp`, `codex-acp`, `claude`, or `codex`)
+is installed and authenticated on your machine. Start the daemon immediately
+with zero required configuration (generates an ephemeral local Bearer key on
+stderr if `DISPATCHD_SERVER_KEY` is unset):
+
+**macOS / Linux:**
 
 ```bash
 export DISPATCHD_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+dispatchd serve --host 127.0.0.1 --port 8420
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:DISPATCHD_SERVER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
 dispatchd serve --host 127.0.0.1 --port 8420
 ```
 
@@ -72,7 +82,10 @@ For persistent configuration and policy customization:
 
 ```bash
 dispatchd init-config
+# macOS / Linux:
 dispatchd serve --config ~/.config/dispatchd/dispatchd.yaml --env-file ~/.config/dispatchd/env
+# Windows (PowerShell):
+# dispatchd serve --config "$env:LOCALAPPDATA\dispatchd\config\dispatchd.yaml" --env-file "$env:LOCALAPPDATA\dispatchd\config\env"
 ```
 
 Dispatch and control tasks from another terminal (reusing the same `DISPATCHD_SERVER_KEY`):
@@ -128,7 +141,7 @@ complete architecture specification and state machine diagram.
   `task_status`, `get_credential_meta`) runs over pure-stdlib `dispatchd-cli`
   authenticated by a per-task `0600` runtime token file on loopback HTTP only.
 
-## 🖥️ Cross-Platform Background Service (macOS & Linux)
+## 🖥️ Cross-Platform Background Service (macOS, Linux & Windows)
 
 Generate or copy a ready-to-install user service definition supporting planned
 exit-code `75` hot restarts. See [docs/deployment.md](docs/deployment.md) for
@@ -140,12 +153,16 @@ dispatchd service-template --platform launchd
 
 # Linux systemd --user service
 dispatchd service-template --platform systemd
+
+# Windows Task Scheduler + PowerShell supervisor installer
+dispatchd service-template --platform windows -o "$env:LOCALAPPDATA\dispatchd\install-dispatchd-task.ps1"
 ```
 
 Static templates are also provided under:
 
 - macOS: `templates/launchd/io.dispatchd.server.plist` and `templates/launchd/run-dispatchd.sh`
 - Linux: `templates/systemd/dispatchd.service`
+- Windows: `templates/windows/run-dispatchd.ps1` and `templates/windows/dispatchd-task.xml`
 - Environment variables: `templates/env.example`
 
 ## 🔧 Standard ACP Profiles & Optional Proxy
@@ -156,8 +173,8 @@ proxy:
 ```python
 from dispatchd.adapters import AcpProfile, AcpRunner
 
-# Built-in presets: "gemini", "opencode", "claude-agent-acp", "codex-acp"
-runner = AcpRunner(cwd="/path/to/repo", profile=AcpProfile.preset("gemini"))
+# Built-in presets: "gemini", "opencode", "codebuddy", "claude-agent-acp", "codex-acp"
+runner = AcpRunner(cwd="/path/to/repo", profile=AcpProfile.preset("codebuddy"))
 ```
 
 Custom ACP profiles can also be registered directly in `dispatchd.yaml` under

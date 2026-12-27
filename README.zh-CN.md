@@ -9,15 +9,15 @@
 与面向人类盯屏操作的桌面代理开发环境（ADE）、终端多开面板或网页看板不同，`dispatchd` 专注解决**无头后台编排可靠性**这一核心问题：
 
 - 🔄 **持久化十二态调度内核**：采用单文件 SQLite WAL 账本，内置双并发池（`interactive` 与 `background`）、前置依赖有向无环图（DAG）自动交接、运行中纠偏插话、协作取消以及带 `gate_version` 乐观锁的审批与提问关口。
-- 🔌 **标准 ACP 优先的多执行者适配**：提供零配置的 `AcpRunner` 适配标准 Agent Client Protocol（stdio JSON-RPC 2.0），内置 Gemini CLI（`gemini --acp`）、OpenCode（`opencode acp`）、`claude-agent-acp` 与 `codex-acp` 四组预设，并原生支持 Claude Code SDK、Codex `app-server` 以及通用 HTTP+SSE 远程代理。
-- 🛡️ **确定性命令与写入审批门禁**：基于 Shell 分词与 YAML 策略清单对命令和工作区写入做确定性判定，既不绑定操作系统专用沙盒，也不依赖大模型临场猜测。
+- 🔌 **标准 ACP 优先的多执行者适配**：提供零配置的 `AcpRunner` 适配标准 Agent Client Protocol（stdio JSON-RPC 2.0），内置 Gemini CLI（`gemini --acp`）、OpenCode（`opencode acp`）、CodeBuddy（`codebuddy --acp`）、`claude-agent-acp` 与 `codex-acp` 五组预设，并原生支持 Claude Code SDK、Codex `app-server` 以及通用 HTTP+SSE 远程代理。
+- 🛡️ **确定性命令与写入审批门禁**：基于跨平台 Shell 分词（兼容 POSIX `sh`/`bash`/`zsh` 与原生 Windows `powershell`/`pwsh`/`cmd /c`）及 YAML 策略清单对命令和工作区写入做确定性判定，既不绑定操作系统专用沙盒，也不依赖大模型临场猜测。
 - 🧰 **紧凑双面 MCP 与零依赖 CLI**：上游主管侧 MCP 压缩为 **9 项高频原语加 1 项按需发现工具**（每项工具参数声明均小于 `512 B`）；下游执行者侧 MCP 锁定为 **4 项安全边界工具**，低频进度汇报与文件登记转交纯标准库 `dispatchd-cli` 与每任务独立 `0600` 运行期令牌。
 - 🔔 **签名 Webhook 与实时 SSE 事件流**：同时提供实时 SSE 流（`/v1/events`）和带时间戳防重放的 HMAC-SHA256 签名 Webhook（`X-Dispatchd-Signature`），内置重试与重定向阻断，可直接驱动飞书与 Slack 交互审批卡片。
 - ♻️ **计划热重启与可靠性基础组件**：`dispatchd serve` 内置退出码 `75` 计划热重启（配合一次性 `dispatchd-restart-pending` 标记）与 `ShutdownWatchdog` 优雅停机兜底，同时提供可复用的 `LivenessWatchdog` 与三家供应商限额重置时间解析模块（`quota_wait`）供宿主按需接入。
 
 ## 📦 安装与一键启动
 
-运行环境要求 macOS 或 Linux 下的 Python `3.11+`。
+运行环境要求 **macOS、Linux 或原生 Windows**（无需 WSL）下的 Python `3.11+`。
 
 ```bash
 pip install dispatchd
@@ -34,18 +34,30 @@ pip install -e ".[dev]"
 
 ### ⚡ 一条命令启动本机守护进程
 
-启动前请确认本机已安装并登录目标外部代理 CLI（例如 `gemini`、`opencode`、`claude-agent-acp`、`codex-acp`、`claude` 或 `codex`）。安装 `dispatchd` 后无需预先编写配置文件即可直接启动；若未设置 `DISPATCHD_SERVER_KEY`，进程会在标准错误流打印本次生成的临时 Bearer 密钥：
+启动前请确认本机已安装并登录目标外部代理 CLI（例如 `gemini`、`opencode`、`codebuddy`、`claude-agent-acp`、`codex-acp`、`claude` 或 `codex`）。安装 `dispatchd` 后无需预先编写配置文件即可直接启动；若未设置 `DISPATCHD_SERVER_KEY`，进程会在标准错误流打印本次生成的临时 Bearer 密钥：
+
+**macOS / Linux：**
 
 ```bash
 export DISPATCHD_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 dispatchd serve --host 127.0.0.1 --port 8420
 ```
 
-若需要持久化配置与自定义审批策略，先初始化配置目录再通过 `--env-file` 安全载入 `0600` 环境变量文件启动：
+**Windows（PowerShell）：**
+
+```powershell
+$env:DISPATCHD_SERVER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+dispatchd serve --host 127.0.0.1 --port 8420
+```
+
+若需要持久化配置与自定义审批策略，先初始化配置目录再通过 `--env-file` 载入环境变量文件启动：
 
 ```bash
 dispatchd init-config
+# macOS / Linux：
 dispatchd serve --config ~/.config/dispatchd/dispatchd.yaml --env-file ~/.config/dispatchd/env
+# Windows（PowerShell）：
+# dispatchd serve --config "$env:LOCALAPPDATA\dispatchd\config\dispatchd.yaml" --env-file "$env:LOCALAPPDATA\dispatchd\config\env"
 ```
 
 随后可在另一个终端沿用同一 `DISPATCHD_SERVER_KEY` 派发与控制任务：
@@ -87,9 +99,9 @@ dispatchd approval 1 once --version 1
 - **上游主管侧 MCP（`/mcp/supervisor/`）**：常驻工具为 9 项高频原语（`dispatch_task`、`list_tasks`、`task_status`、`steer_task`、`pause_task`、`resume_task`、`cancel_task`、`answer_approval`、`answer_question`）加 1 项发现调用入口（`dispatch_tool`）。全部常驻工具参数声明保持在 `512 B` 以内，且 `/mcp/supervisor` 与 `/mcp/supervisor/` 均直接受理，不触发 POST 307 重定向。
 - **下游执行者侧 MCP（`/mcp/executor/`）**：独立守护进程在发现与调用两层均锁定为 4 项安全边界工具（`submit_report`、`ask_user`、`credential_use`、`push_qr_login`）。其余低频汇报与查询走纯标准库 `dispatchd-cli`，通过单任务 `0600` 运行期令牌文件且仅限回环 HTTP 通信。
 
-## 🖥️ 跨平台后台服务模板（macOS 与 Linux）
+## 🖥️ 跨平台后台服务模板（macOS、Linux 与 Windows）
 
-`dispatchd` 提供 macOS `launchd` 与 Linux `systemd` 用户级服务模板，原生配合退出码 `75` 的计划热重启机制。详细安装、日志与升级步骤见 [docs/deployment.md](docs/deployment.md)。
+`dispatchd` 提供 macOS `launchd`、Linux `systemd` 与 Windows 计划任务（PowerShell 守护循环）用户级服务模板，原生配合退出码 `75` 的计划热重启机制。详细安装、日志与升级步骤见 [docs/deployment.md](docs/deployment.md)。
 
 ```bash
 # 生成 macOS LaunchAgent 模板
@@ -97,12 +109,16 @@ dispatchd service-template --platform launchd
 
 # 生成 Linux systemd 用户服务模板
 dispatchd service-template --platform systemd
+
+# 生成 Windows 计划任务与后台守护安装脚本
+dispatchd service-template --platform windows -o "$env:LOCALAPPDATA\dispatchd\install-dispatchd-task.ps1"
 ```
 
 静态模板文件同时保存在仓库 `templates/` 目录下：
 
 - macOS：`templates/launchd/io.dispatchd.server.plist` 与 `templates/launchd/run-dispatchd.sh`
 - Linux：`templates/systemd/dispatchd.service`
+- Windows：`templates/windows/run-dispatchd.ps1` 与 `templates/windows/dispatchd-task.xml`
 - 环境变量模板：`templates/env.example`
 
 ## 🔧 标准 ACP 预设与可选代理
@@ -112,8 +128,8 @@ dispatchd service-template --platform systemd
 ```python
 from dispatchd.adapters import AcpProfile, AcpRunner
 
-# 内置预设："gemini"、"opencode"、"claude-agent-acp"、"codex-acp"
-runner = AcpRunner(cwd="/path/to/repo", profile=AcpProfile.preset("gemini"))
+# 内置预设："gemini"、"opencode"、"codebuddy"、"claude-agent-acp"、"codex-acp"
+runner = AcpRunner(cwd="/path/to/repo", profile=AcpProfile.preset("codebuddy"))
 ```
 
 如需接入自定义 ACP 代理或启用可选护栏，可在 `dispatchd.yaml` 的 `acp.profiles` 中配置 YAML 文件路径（例如参考 `templates/acp_agy_profile.yaml`）或内联命令字典。内核不内置任何默认代理端口；显式设置 `ACP_PROXY_URL` 或 `proxy_url` 时会自动注入代理并保留回环 `NO_PROXY`，未设置时按当前运行环境原样继承。

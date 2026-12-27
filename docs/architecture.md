@@ -65,20 +65,22 @@ All host-specific behaviors live behind five `@runtime_checkable` interfaces in
    `send`, `steer`, `interrupt`, `raw_events`, `set_model`,
    `set_permission_mode`, `close`). Built-in adapters:
    - `AcpRunner`: Standard stdio JSON-RPC 2.0 ACP client with built-in presets
-     (`gemini`, `opencode`, `claude-agent-acp`, `codex-acp`), YAML custom
-     profiles, opt-in guardrails (`AcpGuardrailConfig`), and opt-in proxy
-     (`ACP_PROXY_URL`).
+     (`gemini`, `opencode`, `codebuddy`, `claude-agent-acp`, `codex-acp`),
+     YAML custom profiles, opt-in guardrails (`AcpGuardrailConfig`), and opt-in
+     proxy (`ACP_PROXY_URL`).
    - `ClaudeCodeAdapter`: Official `claude-agent-sdk` wrapper (optional extra
      `dispatchd[claude]`).
    - `CodexAppServerAdapter`: Codex JSON-RPC `app-server` subprocess driver.
    - `HttpAgentAdapter`: Generic REST + SSE remote agent runner.
 2. **`ApprovalPolicy`**: Evaluates commands (`decide_command`), file writes
    (`decide_write`), and pending escalation callbacks (`on_pending`).
-   `DefaultApprovalPolicy` parses compound shell commands, strips wrappers
-   (`env`, `nice`, `timeout`, shell keywords, command substitutions), enforces
-   a hard-deny shortlist (`sudo`/`su`, `git push --force`, `curl|sh`), allows
-   safe read-only commands and in-workdir writes, and escalates ambiguous
-   actions to human confirmation with optimistic locking (`gate_version`).
+   `DefaultApprovalPolicy` parses compound POSIX and Windows (`powershell`,
+   `pwsh`, `cmd /c`) commands, strips wrappers (`env`, `nice`, `timeout`, shell
+   keywords, command substitutions), enforces a hard-deny shortlist
+   (`sudo`/`su`/`runas`/`gsudo`, `git push --force`, `curl|sh`, `irm|iex`,
+   `format`, root/system deletes), allows safe read-only commands and in-workdir
+   writes (hardened against Windows `\\?\` / device paths / ADS), and escalates
+   ambiguous actions to human confirmation with optimistic locking (`gate_version`).
 3. **`NotifySink`**: Receives lifecycle events (`emit_event`), terminal
    outcomes (`notify_terminal`), escalated approval gates (`notify_gate`), and
    executor questions (`notify_question`). `WebhookNotifySink` signs payloads
@@ -127,8 +129,8 @@ discovery tool**, with every `inputSchema` compacted below `512 B`:
   writes a one-shot `dispatchd-restart-pending` marker, arms `ShutdownWatchdog`
   (22 s hard bound alongside Uvicorn's 20 s graceful shutdown), closes open SSE
   streams, and exits with status code `75`. Process managers (`launchd` with
-  `SuccessfulExit=false`, `systemd` with `Restart=on-failure`) relaunch the
-  daemon immediately. On standalone startup, the marker is consumed atomically
+  `SuccessfulExit=false`, `systemd` with `Restart=on-failure`, or the Windows
+  PowerShell supervisor under Task Scheduler) relaunch the daemon immediately. On standalone startup, the marker is consumed atomically
   and `CoreTaskService` re-dispatches previously active tasks from SQLite state
   while marking interrupted interactive gates explicitly (full session-ID
   reattachment is left to host adapters that persist external session handles).

@@ -7,7 +7,7 @@ default_executor: acp
 owner_label: owner
 
 acp:
-  # Built-in presets: gemini, opencode, claude-agent-acp, codex-acp
+  # Built-in presets: gemini, opencode, codebuddy, claude-agent-acp, codex-acp
   default_preset: gemini
   # Optional custom ACP profiles (YAML path relative to this config, or inline mapping):
   # profiles:

@@ -38,10 +38,20 @@ locking and operator allowlists.
 Generate strong local secrets and start `dispatchd` with
 [dispatchd.webhook.example.yaml](dispatchd.webhook.example.yaml):
 
+**macOS / Linux:**
+
 ```bash
 export DISPATCHD_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 export DISPATCHD_WEBHOOK_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 dispatchd serve --config examples/chat-webhook-cards/dispatchd.webhook.example.yaml
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:DISPATCHD_SERVER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+$env:DISPATCHD_WEBHOOK_SECRET = python -c "import secrets; print(secrets.token_urlsafe(32))"
+dispatchd serve --config examples\chat-webhook-cards\dispatchd.webhook.example.yaml
 ```
 
 ## Step 2: Start the Chat Approval Card Bridge

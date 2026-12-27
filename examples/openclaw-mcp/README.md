@@ -11,11 +11,22 @@ minimal token overhead to OpenClaw's tool list.
 ## Step 1: Start `dispatchd`
 
 Make sure the external agent CLI you plan to dispatch to (such as `gemini`,
-`opencode`, `claude-agent-acp`, or `codex-acp`) is installed and authenticated.
+`opencode`, `codebuddy`, `claude-agent-acp`, or `codex-acp`) is installed and
+authenticated.
+
+**macOS / Linux:**
 
 ```bash
 pip install dispatchd
 export DISPATCHD_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+dispatchd serve --host 127.0.0.1 --port 8420
+```
+
+**Windows (PowerShell):**
+
+```powershell
+pip install dispatchd
+$env:DISPATCHD_SERVER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
 dispatchd serve --host 127.0.0.1 --port 8420
 ```
 

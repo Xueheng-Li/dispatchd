@@ -7,17 +7,28 @@ Codex, or HTTP agents without blocking foreground chat.
 
 ## Step 1: Start `dispatchd`
 
+**macOS / Linux:**
+
 ```bash
 pip install dispatchd
 export DISPATCHD_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 dispatchd serve --host 127.0.0.1 --port 8420
 ```
 
-## Step 2: Store the Key in `~/.hermes/.env` (`0600`)
+**Windows (PowerShell):**
+
+```powershell
+pip install dispatchd
+$env:DISPATCHD_SERVER_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+dispatchd serve --host 127.0.0.1 --port 8420
+```
+
+## Step 2: Store the Key in `~/.hermes/.env` (`0600` on POSIX / user-private on Windows)
 
 Keep credentials out of `config.yaml` by referencing `${DISPATCHD_SERVER_KEY}`
-from `~/.hermes/.env` (see [hermes.env.example](hermes.env.example)). Create the
-file under restrictive permissions before appending:
+from `~/.hermes/.env` (or `%USERPROFILE%\.hermes\.env` on Windows; see
+[hermes.env.example](hermes.env.example)). Create the file under restrictive
+permissions before appending:
 
 ```bash
 mkdir -p ~/.hermes
