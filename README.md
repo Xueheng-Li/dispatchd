@@ -4,6 +4,20 @@
 
 简体中文 | [English](README.en.md)
 
+## 🤖 交给你的 AI Agent 一键安装与接入（推荐）
+
+无需手动翻配置文档，直接复制下面这段指令发给你的 AI Agent（Claude Code、Hermes、Codex、OpenClaw 等），它会自己完成安装、启动、接入 MCP 并装好配套 Skill：
+
+```text
+请帮我安装并接入 dispatchd 作为后台多智能体任务控制面：
+1. 在本机执行 pip install dispatchd 并运行 dispatchd init-config；生成私有 0600 环境变量文件保存随机 DISPATCHD_SERVER_KEY，随后在 127.0.0.1:8420 启动 dispatchd serve 并验证 GET http://127.0.0.1:8420/health 返回 ok。
+2. 将监督者 MCP 端点 http://127.0.0.1:8420/mcp/supervisor/（Header 携带 Authorization: Bearer <DISPATCHD_SERVER_KEY>）接入你自己的 MCP 配置。
+3. 读取并安装官方配套 Agent Skill：仓库路径 skills/dispatchd/SKILL.md（直链：https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/skills/dispatchd/SKILL.md）。
+4. 完成后调用 list_tasks 与 list_executors 做一次联通自检，再向我汇报已就绪状态与可用执行者列表。
+```
+
+> 配套标准 Agent Skill 文件：[skills/dispatchd/SKILL.md](skills/dispatchd/SKILL.md) ｜ [GitHub Raw 直链](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/skills/dispatchd/SKILL.md)
+
 `dispatchd` 是一个轻量的常驻 Python 守护进程与核心调度库。它为上游 AI 助手（如 OpenClaw 与 Hermes Agent）以及聊天机器人（飞书、Slack、Telegram、Discord）提供可靠、可审计、可恢复的后台长任务执行底座。
 
 与面向人类盯屏操作的桌面代理开发环境（ADE）、终端多开面板或网页看板不同，`dispatchd` 专注解决**无头后台编排可靠性**这一核心问题：

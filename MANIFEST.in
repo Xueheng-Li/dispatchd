@@ -7,6 +7,7 @@ include pyproject.toml
 include .gitleaks.toml
 include docs/architecture.md
 include docs/deployment.md
+include skills/dispatchd/SKILL.md
 include templates/dispatchd.example.yaml
 include templates/approval_policy.example.yaml
 include templates/acp_agy_profile.yaml

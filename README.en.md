@@ -4,6 +4,20 @@
 
 [简体中文](README.md) | English
 
+## 🤖 One-Prompt Setup for Your AI Agent (Recommended)
+
+Skip manual wiring—copy and paste the prompt below directly to your AI Agent (Claude Code, Hermes, Codex, OpenClaw, etc.) so it installs `dispatchd`, starts the daemon, connects MCP, and installs the bundled Agent Skill on its own:
+
+```text
+Please install and connect dispatchd as my headless background multi-agent task control plane:
+1. Run `pip install dispatchd` and `dispatchd init-config`, create a private `0600` env file with a random `DISPATCHD_SERVER_KEY`, start `dispatchd serve` on `127.0.0.1:8420`, and verify `GET http://127.0.0.1:8420/health` returns ok.
+2. Add the supervisor MCP endpoint `http://127.0.0.1:8420/mcp/supervisor/` (`Authorization: Bearer <DISPATCHD_SERVER_KEY>`) to your MCP configuration.
+3. Read and install the official bundled Agent Skill at repo path `skills/dispatchd/SKILL.md` (Raw URL: https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/skills/dispatchd/SKILL.md).
+4. Run a quick self-check with `list_tasks` and `list_executors`, then report readiness and available executors.
+```
+
+> Bundled standard Agent Skill: [skills/dispatchd/SKILL.md](skills/dispatchd/SKILL.md) | [GitHub Raw URL](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/skills/dispatchd/SKILL.md)
+
 `dispatchd` is a lightweight, persistent Python daemon and library that gives
 upstream AI assistants (such as OpenClaw and Hermes Agent) and chat bots
 (Feishu / Lark, Slack, Telegram, Discord) a reliable, auditable control plane
