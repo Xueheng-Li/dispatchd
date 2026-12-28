@@ -2,6 +2,53 @@
 
 All notable changes to `dispatchd` are documented in this file.
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- **Crash and OOM status accuracy**: `AcpRunner` and `CodexAppServerAdapter` now
+  raise on unexpected EOF or non-zero subprocess exit instead of letting
+  `CoreTaskService` mark crashed runs as `completed` and unblock downstream DAG
+  children.
+- **Case-insensitive control-file protection**: `_is_internal_control_file` now
+  normalizes filenames case-insensitively and blocks `dispatchd-restart-pending`,
+  `events.jsonl`, `seq`, and `.db*` variants on macOS APFS and Windows NTFS
+  (preventing `CLI_AUTH.JSON` token disclosure).
+- **Workspace and sensitive-read hardening**: `CoreTaskService.create_task` now
+  enforces configured `work_roots` and rejects filesystem-root `workdir` values;
+  `DefaultApprovalPolicy` now escalates read-only commands targeting
+  `protected_paths` and blocks process-substitution/interpreter pipes,
+  macOS `/private/etc` / system subpath / home deletes, `xargs`/`find -exec`
+  wrappers, and `git push --delete` / `:ref` deletes.
+- **Bind safety, executor MCP scoping, and terminal report immutability**:
+  `dispatchd serve` now refuses `--no-auth` on non-loopback hosts unless
+  `--allow-insecure-bind` is explicitly passed; `/mcp/executor/` accepts
+  per-task `0600` runtime tokens on loopback strictly scoped to the bound
+  `task_id`; `submit_report` rejects writes to terminal tasks.
+- **POSIX process-tree teardown**: `AcpRunner` and `CodexAppServerAdapter` now
+  start POSIX children in their own session (`start_new_session=True`) and
+  terminate the full process group (`os.killpg`) on cancel/close so descendant
+  processes are not leaked as orphans.
+- **ACP turn cleanliness & standalone trace**: Removed unsolicited post-denial
+  follow-up prompts and raw regex leakage in `AcpRunner`; wired standalone
+  `CoreTaskService.trace` to SQLite WAL and emitted live tool-call trace nodes
+  with `plan_step` and `filter` support.
+- **Cross-platform `init-config` & transport hardening**: `init-config` no
+  longer overrides built-in Windows/POSIX read-only command allowlists (added
+  additive `extra_readonly_bins`); `HttpAgentAdapter` blocks HTTP redirects
+  (`allow_redirects=False`); `ClaudeCodeAdapter` scrubs all `DISPATCHD_SERVER_*`,
+  `DISPATCHD_WEBHOOK_*`, `DISPATCHD_ENV_FILE`, and `HTTP_AGENT_API_KEY` env
+  vars; `CoreBearerAuth` supports ASGI `root_path` and `/health/`.
+- **CLI & API validation**: Added `dispatchd --version`, concise stderr error
+  reporting without raw tracebacks, `eta_minutes` / `executor` /
+  `reasoning_effort` validation across lifecycle endpoints, and unified
+  structured `report_not_found` 404 JSON responses.
+
+### Documentation
+- Switched default `README.md` to Chinese (moving English to `README.en.md`),
+  added top-of-page copy-paste AI Agent setup prompts, bundled standard Agent
+  Skill `skills/dispatchd/SKILL.md`, and embedded four high-resolution visual
+  architecture/feature/highlight/comparison diagrams under `docs/visuals/`.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

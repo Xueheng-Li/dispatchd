@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatchd"
-version = "0.1.0"
+version = "0.1.1"
 description = "Headless multi-agent background task control plane for AI assistants and bots"
 readme = "README.md"
 license = "Apache-2.0"
