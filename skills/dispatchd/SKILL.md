@@ -1,13 +1,13 @@
 ---
 name: dispatchd
 description: >
-  使用 dispatchd 无头多执行者后台任务控制面安装、启动守护进程、接入 /mcp/supervisor/ MCP、派发与管理后台长任务（查状态、steer 纠偏、审批与提问处理、暂停恢复取消、读取报告与交付物）。
-  Use when installing, configuring, starting, or operating dispatchd (headless multi-agent background task control plane) via MCP (/mcp/supervisor/) or CLI to dispatch, monitor, steer, approve, answer, cancel, or inspect reports and files from background agent tasks.
+  使用 dispatchd 后台多工具任务调度服务安装、启动守护进程、接入 /mcp/supervisor/ MCP、派发与管理后台长任务（查状态、steer 纠偏、审批与提问处理、暂停恢复取消、读取报告与交付物）。
+  Use when installing, configuring, starting, or operating dispatchd (background multi-agent task scheduler for AI assistants and chat bots) via MCP (/mcp/supervisor/) or CLI to dispatch, monitor, steer, approve, answer, cancel, or inspect reports and files from background agent tasks.
 ---
 
 # dispatchd 监督者操作手册（Agent Skill）
 
-`dispatchd` 是一个轻量的无头多执行者后台任务控制面（Python 守护进程，默认监听 `http://127.0.0.1:8420`）。你可以作为上游监督者 Agent（如 Claude Code、Hermes、Codex、OpenClaw），通过 `dispatchd` 把耗时的编码、调研、测试或文档任务交给后台执行者（Gemini CLI、OpenCode、CodeBuddy、Claude Code、Codex、HTTP Agent 等）异步运行，并随时掌控状态、纠偏、审批与验收。
+`dispatchd` 是一个跑在本机后台的轻量多工具任务调度服务（Python 守护进程，默认监听 `http://127.0.0.1:8420`）。你可以作为上游监督者 Agent（如 Claude Code、Hermes、Codex、OpenClaw），通过 `dispatchd` 把耗时的编码、调研、测试或文档任务交给后台执行者（Gemini CLI、OpenCode、CodeBuddy、Claude Code、Codex、HTTP Agent 等）异步运行，并随时掌控状态、纠偏、审批与验收。
 
 ## 1. 适用场景与分工边界
 

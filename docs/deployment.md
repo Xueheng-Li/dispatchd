@@ -1,8 +1,8 @@
 # Cross-Platform Deployment Guide (macOS, Linux & Windows)
 
-`dispatchd` runs as a loopback-only headless user daemon on macOS (`launchd`),
-Linux (`systemd --user`), and native Windows (Python `3.11+`, PowerShell
-supervisor + Windows Task Scheduler — no WSL required). All three platform
+`dispatchd` runs as a loopback-only background user daemon (no GUI required) on
+macOS (`launchd`), Linux (`systemd --user`), and native Windows (Python `3.11+`,
+PowerShell supervisor + Windows Task Scheduler — no WSL required). All three platform
 templates handle **exit code `75`** planned hot restarts cleanly, and
 `dispatchd serve` natively loads an environment file via `--env-file` /
 `DISPATCHD_ENV_FILE` without requiring shell sourcing or a source checkout.

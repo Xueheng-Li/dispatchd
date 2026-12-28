@@ -1,7 +1,8 @@
 # dispatchd Architecture
 
-`dispatchd` is a headless multi-agent background task control plane designed as
-both a standalone daemon (`dispatchd serve`) and an embeddable Python library
+`dispatchd` is a lightweight background multi-agent task scheduler for AI
+assistants and chat bots. It runs without a GUI and is designed as both a
+standalone daemon (`dispatchd serve`) and an embeddable Python library
 (`CoreTaskService` + `create_core_router`).
 
 ## 1. High-Level Topology
@@ -14,7 +15,7 @@ both a standalone daemon (`dispatchd serve`) and an embeddable Python library
         │  HTTP REST + SSE (/v1/tasks, /v1/events, Bearer auth)
         ▼
   ┌──────────────────────────────────────────────────────────────────┐
-  │                       dispatchd Control Plane                    │
+  │                    dispatchd Background Scheduler                │
   │                                                                  │
   │  CoreTaskService (12-state FSM, dual pools, DAG, steer queue)    │
   │   ├── StateStore          (CoreSqliteStateStore, SQLite WAL)     │

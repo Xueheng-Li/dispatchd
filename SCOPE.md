@@ -1,8 +1,9 @@
 # Project Scope (`SCOPE.md`)
 
-`dispatchd` is a **headless multi-agent background task control plane** for AI
+`dispatchd` is a **background multi-agent task scheduler** (with no GUI) for AI
 assistants (such as OpenClaw and Hermes Agent) and chat bots (Feishu / Lark,
-Slack, Telegram, Discord).
+Slack, Telegram, Discord). It lets foreground assistants hand off long jobs to
+multiple local or remote AI tools reliably.
 
 This document defines what belongs in `dispatchd` and what is intentionally out
 of scope so the core kernel stays small, reliable, auditable, and sustainable
@@ -75,7 +76,7 @@ separate repositories consuming `dispatchd`'s HTTP+SSE API or five plugin
 
 ## 中文范围声明摘要
 
-`dispatchd` 专注**无头多执行者后台任务控制面**。以下五类贡献欢迎提交 PR：标准 ACP 与多执行者适配器改进、确定性审批门禁加固、跨平台守护进程模板（macOS / Linux / Windows）、不污染核心依赖的可选聊天卡片桥接插件（如基于公开 HTTP REST + SSE 接口的 `dispatchd[feishu]`）与签名 Webhook 示例、测试与文档完善。
+`dispatchd` 专注**后台多工具任务调度与管理**（不提供图形界面）。以下五类贡献欢迎提交 PR：标准 ACP 与多执行者适配器改进、确定性审批门禁加固、跨平台守护进程模板（macOS / Linux / Windows）、不污染核心依赖的可选聊天卡片桥接插件（如基于公开 HTTP REST + SSE 接口的 `dispatchd[feishu]`）与签名 Webhook 示例、测试与文档完善。
 
 以下类别明确属于范围之外，相关 PR 将直接拒收：桌面图形界面（GUI）、网页看板与后台管理界面、终端 TUI 面板或 `tmux` 复用器、Git 工作树与 PR 自动审查机器人、个人语音管家或日程/会议/记忆专属子系统、依赖大模型猜测的审批逻辑，以及硬编码个人路径或私有代理的配置。如需人机界面或业务定制，请在外围仓库消费 `dispatchd` 的 HTTP+SSE 接口或通过五组 `Protocol` 插件协议反向依赖接入。
 
