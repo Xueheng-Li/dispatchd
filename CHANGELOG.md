@@ -2,6 +2,14 @@
 
 All notable changes to `dispatchd` are documented in this file.
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- **Cross-platform adapter compatibility & privacy scan alignment** (PR #1): Deferred Codex/Claude adapter default binary resolution for Linux and Windows compatibility, and aligned `privacy_scan.py` with `.gitignore` rules to avoid false positives.
+
+### Changed
+- **Plain-language README & Markdown tables**: Rewrote the opening of `README.md` and `README.en.md` in plain language and replaced rendered text-card/comparison images with native Markdown tables.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

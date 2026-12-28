@@ -350,7 +350,7 @@ class CodexAppServerAdapter:
             await self.call(
                 "initialize",
                 {
-                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": "0.2.0"},
+                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": "0.2.1"},
                     "capabilities": {"experimentalApi": True},
                 },
                 timeout=60.0,
