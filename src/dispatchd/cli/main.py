@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import yaml
 
+from .. import __version__
 from .._platform import (
     check_private_file_permissions,
     configure_stdio_utf8,
@@ -307,6 +309,16 @@ def _resolve_policy_source(policy_src: Any, config_path: str | None) -> Any:
     return policy_src
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    if h in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def build_serve_runtime(ns: argparse.Namespace) -> tuple[Any, CoreTaskService, SelfRestart, str, int]:
     """Build the configured FastAPI app, CoreTaskService, SelfRestart, host, and port."""
     env_file = getattr(ns, "env_file", None) or os.environ.get("DISPATCHD_ENV_FILE") or None
@@ -318,6 +330,18 @@ def build_serve_runtime(ns: argparse.Namespace) -> tuple[Any, CoreTaskService, S
     port = int(ns.port if ns.port is not None else (cfg.get("port") or 8420))
     if not (1 <= port <= 65535):
         raise ValueError(f"port must be between 1 and 65535, got {port}")
+    allow_insecure = bool(getattr(ns, "allow_insecure_bind", False))
+    if ns.no_auth and not _is_loopback_host(host) and not allow_insecure:
+        raise ValueError(
+            f"refusing to bind non-loopback host {host!r} with --no-auth; "
+            "set DISPATCHD_SERVER_KEY or pass --allow-insecure-bind explicitly"
+        )
+    if not _is_loopback_host(host):
+        print(
+            f"WARNING: dispatchd is binding to non-loopback address {host!r} without built-in TLS; "
+            "place behind an authenticated TLS reverse proxy.",
+            file=sys.stderr,
+        )
     data_dir = Path(ns.data_dir or cfg.get("data_dir") or default_core_data_dir()).expanduser()
     key = ns.server_key or os.environ.get("DISPATCHD_SERVER_KEY") or str(cfg.get("server_key") or "")
     if not key and not ns.no_auth:
@@ -439,13 +463,13 @@ def _cmd_init_config(ns: argparse.Namespace) -> int:
             "protected_paths:\n"
             + "\n".join(protected_lines)
             + "\n"
-            "readonly_bins:\n"
-            "  - ls\n"
-            "  - cat\n"
-            "  - rg\n"
-            "  - grep\n"
-            "  - head\n"
-            "  - tail\n",
+            "# Built-in cross-platform POSIX + Windows read-only bins are enabled automatically.\n"
+            "# Add extra read-only binaries without replacing built-ins:\n"
+            "extra_readonly_bins: []\n"
+            "# Uncomment readonly_bins only if you want to replace the built-in list completely:\n"
+            "# readonly_bins:\n"
+            "#   - ls\n"
+            "#   - cat\n",
             encoding="utf-8",
         )
     if not env_example_path.exists() or ns.force:
@@ -817,6 +841,7 @@ def _api_call(ns: argparse.Namespace, method: str, path: str, body: dict[str, An
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dispatchd", description="Headless multi-agent task control plane.")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--url", default=None, help="Daemon URL (default http://127.0.0.1:8420)")
     p.add_argument("--server-key", default=None, help="Bearer token (default DISPATCHD_SERVER_KEY)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -828,6 +853,11 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--env-file", default=None, help="Optional 0600 KEY=VALUE env file (or DISPATCHD_ENV_FILE)")
     ps.add_argument("--data-dir", default=None)
     ps.add_argument("--no-auth", action="store_true")
+    ps.add_argument(
+        "--allow-insecure-bind",
+        action="store_true",
+        help="Explicitly allow --no-auth on non-loopback hosts (not recommended)",
+    )
     ps.add_argument("--log-level", default="info")
 
     pi = sub.add_parser("init-config", help="Write starter configuration files")
@@ -891,52 +921,56 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     configure_stdio_utf8()
     ns = build_parser().parse_args(argv)
-    if ns.cmd == "serve":
-        return _cmd_serve(ns)
-    if ns.cmd == "init-config":
-        return _cmd_init_config(ns)
-    if ns.cmd == "service-template":
-        return _cmd_service_template(ns)
-    if ns.cmd == "health":
-        return _api_call(ns, "GET", "/health")
-    if ns.cmd == "list":
-        return _api_call(ns, "GET", "/v1/tasks")
-    if ns.cmd == "dispatch":
-        body: dict[str, Any] = {
-            "title": ns.title,
-            "brief": ns.brief,
-            "workdir": ns.workdir,
-            "executor": ns.executor,
-            "model": ns.model,
-        }
-        if ns.depends_on:
-            body["depends_on"] = list(ns.depends_on)
-        return _api_call(ns, "POST", "/v1/tasks", body)
-    if ns.cmd == "status":
-        return _api_call(ns, "GET", f"/v1/tasks/{_quote_ref(ns.ref)}")
-    if ns.cmd == "steer":
-        return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/steer", {"message": ns.message})
-    if ns.cmd == "pause":
-        return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/pause", {})
-    if ns.cmd == "resume":
-        return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/resume", {"model": ns.model})
-    if ns.cmd == "cancel":
-        return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/cancel", {})
-    if ns.cmd == "approval":
-        return _api_call(
-            ns,
-            "POST",
-            f"/v1/tasks/{_quote_ref(ns.ref)}/approval",
-            {"choice": ns.choice, "approval_id": ns.approval_id, "gate_version": ns.version},
-        )
-    if ns.cmd == "answer":
-        return _api_call(
-            ns,
-            "POST",
-            f"/v1/tasks/{_quote_ref(ns.ref)}/answer",
-            {"answer": ns.answer, "question_id": ns.question_id, "gate_version": ns.version},
-        )
-    return 2
+    try:
+        if ns.cmd == "serve":
+            return _cmd_serve(ns)
+        if ns.cmd == "init-config":
+            return _cmd_init_config(ns)
+        if ns.cmd == "service-template":
+            return _cmd_service_template(ns)
+        if ns.cmd == "health":
+            return _api_call(ns, "GET", "/health")
+        if ns.cmd == "list":
+            return _api_call(ns, "GET", "/v1/tasks")
+        if ns.cmd == "dispatch":
+            body: dict[str, Any] = {
+                "title": ns.title,
+                "brief": ns.brief,
+                "workdir": ns.workdir,
+                "executor": ns.executor,
+                "model": ns.model,
+            }
+            if ns.depends_on:
+                body["depends_on"] = list(ns.depends_on)
+            return _api_call(ns, "POST", "/v1/tasks", body)
+        if ns.cmd == "status":
+            return _api_call(ns, "GET", f"/v1/tasks/{_quote_ref(ns.ref)}")
+        if ns.cmd == "steer":
+            return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/steer", {"message": ns.message})
+        if ns.cmd == "pause":
+            return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/pause", {})
+        if ns.cmd == "resume":
+            return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/resume", {"model": ns.model})
+        if ns.cmd == "cancel":
+            return _api_call(ns, "POST", f"/v1/tasks/{_quote_ref(ns.ref)}/cancel", {})
+        if ns.cmd == "approval":
+            return _api_call(
+                ns,
+                "POST",
+                f"/v1/tasks/{_quote_ref(ns.ref)}/approval",
+                {"choice": ns.choice, "approval_id": ns.approval_id, "gate_version": ns.version},
+            )
+        if ns.cmd == "answer":
+            return _api_call(
+                ns,
+                "POST",
+                f"/v1/tasks/{_quote_ref(ns.ref)}/answer",
+                {"answer": ns.answer, "question_id": ns.question_id, "gate_version": ns.version},
+            )
+        return 2
+    except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

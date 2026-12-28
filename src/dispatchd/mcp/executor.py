@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
@@ -39,6 +40,10 @@ EXEC_CORE_ORDER: tuple[str, ...] = (
     "push_qr_login",
 )
 EXEC_CORE_TOOLS: frozenset[str] = frozenset(EXEC_CORE_ORDER)
+
+# Request-scoped per-task binding set by CoreBearerAuth when /mcp/executor/ is
+# called using a per-task 0600 runtime token instead of the master server key.
+exec_bound_task_id: ContextVar[str | None] = ContextVar("dispatchd_exec_bound_task_id", default=None)
 
 EXEC_CLI_TOOLS: dict[str, dict[str, str]] = {
     "report_progress": {
@@ -136,6 +141,9 @@ def _build_full_executor_mcp(
     owner = owner_label or (service._owner_label() if hasattr(service, "_owner_label") else "owner")
 
     def _check_grant(task_id: str) -> None:
+        bound = exec_bound_task_id.get()
+        if bound is not None and task_id != bound:
+            raise TaskError("task_forbidden", f"executor token is scoped to {bound}, not {task_id}")
         if allowed_task_id is not None and task_id != allowed_task_id:
             raise TaskError("task_forbidden", f"executor grant is scoped to {allowed_task_id}, not {task_id}")
         if grant_checker is not None:
@@ -482,7 +490,10 @@ class CliExecHandler:
         if scope["type"] != "http":
             return
         req = Request(scope, receive)
-        path = scope.get("path", "").rstrip("/")
+        raw_path = str(scope.get("path") or "")
+        root = str(scope.get("root_path") or "").rstrip("/")
+        rel = raw_path[len(root) :] if (root and raw_path.startswith(root)) else raw_path
+        path = rel.rstrip("/")
         if path == "/v1/cli/exec/tools" and req.method == "GET":
             resp = await self.handle_tools(req)
         elif path == "/v1/cli/exec" and req.method == "POST":

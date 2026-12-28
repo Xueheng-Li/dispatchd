@@ -26,6 +26,7 @@ logger = logging.getLogger("dispatchd.router")
 
 CORE_ERROR_STATUS: dict[str, int] = {
     "task_not_found": 404,
+    "report_not_found": 404,
     "task_ambiguous": 409,
     "task_bad_request": 400,
     "task_conflict": 409,
@@ -80,7 +81,9 @@ def format_sse(event: str, data: Any) -> str:
 
 
 class CoreBearerAuth:
-    """Pure ASGI Bearer auth middleware (skips /health and optional scoped handlers)."""
+    """Pure ASGI Bearer auth middleware (skips /health and supports per-task CLI & executor MCP tokens)."""
+
+    _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
     def __init__(
         self,
@@ -89,21 +92,40 @@ class CoreBearerAuth:
         *,
         open_paths: tuple[str, ...] = CORE_OPEN_PATHS,
         cli_handler: Any = None,
+        service: Any = None,
     ) -> None:
         self.app = app
         self.expected = f"Bearer {key}".encode() if key else b""
-        self.open_paths = open_paths
+        self.open_paths = tuple(p.rstrip("/") or "/" for p in open_paths)
         self.cli_handler = cli_handler
+        self.service = service
+
+    @staticmethod
+    def _relative_path(scope: dict[str, Any]) -> str:
+        path = str(scope.get("path") or "")
+        root = str(scope.get("root_path") or "").rstrip("/")
+        if root and path.startswith(root):
+            return path[len(root) :] or "/"
+        return path
+
+    @classmethod
+    def _is_loopback_scope(cls, scope: dict[str, Any]) -> bool:
+        client = scope.get("client")
+        if not client or not client[0]:
+            return True
+        return str(client[0]).strip().lower() in cls._LOOPBACK_HOSTS
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        rel = self._relative_path(scope)
+        rel_norm = rel.rstrip("/") or "/"
         if (
             scope["type"] == "http"
             and self.cli_handler is not None
-            and scope.get("path", "").rstrip("/") in ("/v1/cli/exec", "/v1/cli/exec/tools")
+            and rel_norm in ("/v1/cli/exec", "/v1/cli/exec/tools")
         ):
             await self.cli_handler(scope, receive, send)
             return
-        if scope["type"] not in ("http", "websocket") or scope.get("path") in self.open_paths:
+        if scope["type"] not in ("http", "websocket") or rel_norm in self.open_paths:
             await self.app(scope, receive, send)
             return
         got = b""
@@ -111,14 +133,33 @@ class CoreBearerAuth:
             if k == b"authorization":
                 got = v
                 break
-        if not self.expected or not hmac.compare_digest(got, self.expected):
-            resp = JSONResponse(
-                {"error": {"code": "unauthorized", "message": "missing or invalid Bearer token"}},
-                status_code=401,
-            )
-            await resp(scope, receive, send)
+        if self.expected and hmac.compare_digest(got, self.expected):
+            await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+        # Allow per-task 0600 runtime CLI tokens on loopback /mcp/executor/ scoped strictly to bound_tid
+        if (
+            scope["type"] == "http"
+            and self.service is not None
+            and (rel_norm == "/mcp/executor" or rel.startswith("/mcp/executor/"))
+            and self._is_loopback_scope(scope)
+        ):
+            verify_fn = getattr(self.service, "verify_cli_token", None)
+            if callable(verify_fn):
+                bound_tid = verify_fn(got.decode("latin-1", errors="replace"))
+                if bound_tid:
+                    from .mcp.executor import exec_bound_task_id
+
+                    token_ctx = exec_bound_task_id.set(bound_tid)
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        exec_bound_task_id.reset(token_ctx)
+                    return
+        resp = JSONResponse(
+            {"error": {"code": "unauthorized", "message": "missing or invalid Bearer token"}},
+            status_code=401,
+        )
+        await resp(scope, receive, send)
 
 
 @dataclass
@@ -344,13 +385,13 @@ def create_core_router(
             except ValueError:
                 return bad_request("round must be a positive integer")
             if round_no < 1:
-                return JSONResponse({"error": "report_not_found"}, status_code=404)
+                return error_response(TaskError("report_not_found", "round must be >= 1"))
         try:
             tid = service.resolve(ref)
             return await service.get_report_async(tid, round_no=round_no)
         except TaskError as exc:
             if exc.code in ("task_not_found", "report_not_found"):
-                return JSONResponse({"error": "report_not_found"}, status_code=404)
+                return error_response(TaskError("report_not_found", exc.message))
             raise
 
     @router.get("/v1/events")
@@ -504,4 +545,4 @@ def create_core_app(
         app.mount("/v1/cli", cli_handler.as_subapp())
     inner: Any = _MCPMountPathNormalizer(app) if sup_app is not None or exe_app is not None else app
     key = server_key if server_key is not None else str(getattr(service.settings, "server_key", "") or "")
-    return CoreBearerAuth(inner, key, cli_handler=cli_handler) if authenticate else inner
+    return CoreBearerAuth(inner, key, cli_handler=cli_handler, service=service) if authenticate else inner

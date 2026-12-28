@@ -246,8 +246,15 @@ class CodexAppServerAdapter:
             reader_err = exc
             logger.error("Codex stdout reader error: %s", exc)
         finally:
-            self._stdout_error = reader_err
             self._stdout_eof = True
+            if reader_err is None and not self.closed.is_set():
+                if self.proc is not None and self.proc.returncode is None:
+                    with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
+                        await asyncio.wait_for(self.proc.wait(), timeout=0.25)
+                rc = self.proc.returncode if self.proc is not None else None
+                if self.turn_id is not None or bool(self._pending) or (rc is not None and rc != 0):
+                    reader_err = self._closed_error()
+            self._stdout_error = reader_err
             for fut in list(self._pending.values()):
                 if not fut.done():
                     fut.set_exception(self._closed_error())
@@ -323,6 +330,8 @@ class CodexAppServerAdapter:
         cflags = subprocess_creation_flags()
         if cflags:
             spawn_kwargs["creationflags"] = cflags
+        elif not is_windows():
+            spawn_kwargs["start_new_session"] = True
         self.proc = await asyncio.create_subprocess_exec(*self._argv(), **spawn_kwargs)
         self._job = create_process_job(self.proc.pid)
         self._spawn(self._read_stdout(), "codex-stdout")
@@ -331,7 +340,7 @@ class CodexAppServerAdapter:
             await self.call(
                 "initialize",
                 {
-                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": "0.1.0"},
+                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": "0.1.1"},
                     "capabilities": {"experimentalApi": True},
                 },
                 timeout=60.0,
@@ -433,13 +442,14 @@ class CodexAppServerAdapter:
                 with contextlib.suppress(Exception):
                     self.proc.stdin.close()
             if self.proc is not None:
+                wait_s = 1.5 if interrupt else 3.0
                 with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError):
-                    await asyncio.wait_for(self.proc.wait(), 5.0)
+                    await asyncio.wait_for(self.proc.wait(), wait_s)
         finally:
             job = self._job
             self._job = None
-            if pid and self.proc is not None and (self.proc.returncode is None or job is not None):
-                await _kill_pid(pid, proc=self.proc, job=job)
+            if pid and self.proc is not None:
+                await _kill_pid(pid, grace=2.0, proc=self.proc, job=job, process_group=not is_windows())
             elif job is not None:
                 job.close()
             self.closed.set()

@@ -327,8 +327,9 @@ async def _kill_pid(
     *,
     proc: asyncio.subprocess.Process | None = None,
     job: WindowsJobObject | None = None,
+    process_group: bool = False,
 ) -> None:
-    await terminate_process(pid, proc=proc, job=job, grace=grace)
+    await terminate_process(pid, proc=proc, job=job, grace=grace, process_group=process_group)
 
 
 def _apply_settings_patch(guardrails: AcpGuardrailConfig) -> None:
@@ -527,8 +528,15 @@ class AcpRunner:
             logger.error("ACP stdout reader failed (%s): %s", self.profile.name, exc)
             self._stderr(f"[stdout error] {exc}")
         finally:
-            self._stdout_error = reader_err
             self._stdout_eof = True
+            if reader_err is None and not self.closed.is_set():
+                if self.proc is not None and self.proc.returncode is None:
+                    with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
+                        await asyncio.wait_for(self.proc.wait(), timeout=0.25)
+                rc = self.proc.returncode if self.proc is not None else None
+                if self._inflight > 0 or bool(self._pending) or (rc is not None and rc != 0):
+                    reader_err = self._closed_error()
+            self._stdout_error = reader_err
             for fut in list(self._pending.values()):
                 if not fut.done():
                     fut.set_exception(self._closed_error())
@@ -606,6 +614,8 @@ class AcpRunner:
         cflags = subprocess_creation_flags()
         if cflags:
             spawn_kwargs["creationflags"] = cflags
+        elif not is_windows():
+            spawn_kwargs["start_new_session"] = True
         self.proc = await asyncio.create_subprocess_exec(*argv, **spawn_kwargs)
         self._job = create_process_job(self.proc.pid)
         self._spawn(self._read_stdout(), f"acp-stdout-{self.profile.name}")
@@ -723,6 +733,7 @@ class AcpRunner:
 
     def _start_prompt(self, text: str) -> None:
         if not self._inflight:
+            self._buf = ""
             self._last_text = ""
             self._errors = []
             self._stop = "end_turn"
@@ -749,10 +760,11 @@ class AcpRunner:
         finally:
             self._inflight -= 1
             if self._inflight == 0:
-                if self._held and not self.closed.is_set():
+                self._flush_text()
+                if self._held and not self.closed.is_set() and self._stop != "cancelled":
                     self._start_prompt(self._held.pop(0))
                 else:
-                    self._flush_text()
+                    self._held.clear()
                     self._q.put_nowait(self._build_result())
 
     def _flush_text(self) -> None:
@@ -804,13 +816,14 @@ class AcpRunner:
                 with contextlib.suppress(Exception):
                     self.proc.stdin.close()
             if self.proc is not None:
+                wait_s = 1.5 if interrupt else 3.0
                 with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError):
-                    await asyncio.wait_for(self.proc.wait(), 5.0)
+                    await asyncio.wait_for(self.proc.wait(), wait_s)
         finally:
             job = self._job
             self._job = None
-            if pid and self.proc is not None and (self.proc.returncode is None or job is not None):
-                await _kill_pid(pid, proc=self.proc, job=job)
+            if pid and self.proc is not None:
+                await _kill_pid(pid, grace=2.0, proc=self.proc, job=job, process_group=not is_windows())
             elif job is not None:
                 job.close()
             self.closed.set()
@@ -971,6 +984,3 @@ class AcpRunner:
             self._reply(rid, {"outcome": {"outcome": "cancelled"}})
         else:
             self._reply(rid, {"outcome": {"outcome": "selected", "optionId": pick.get("optionId")}})
-        if not ok and reason and self._inflight:
-            # Queue explanation for after the active turn settles (never fire overlapping session/prompt).
-            self._held.insert(0, f"[dispatchd] Permission denied: {reason}")

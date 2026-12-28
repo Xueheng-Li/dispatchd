@@ -440,10 +440,30 @@ def is_pid_alive(pid: int) -> bool:
         return True
 
 
-def _terminate_pid_posix(pid: int, sig_name: str) -> None:
+def _is_pgid_alive_posix(pgid: int) -> bool:
+    killpg = getattr(os, "killpg", None)
+    if not callable(killpg) or pgid <= 0:
+        return False
+    try:
+        killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid_posix(pid: int, sig_name: str, *, process_group: bool = False) -> None:
     sig = getattr(signal, sig_name, None)
     if sig is None:
         return
+    if process_group:
+        killpg = getattr(os, "killpg", None)
+        if callable(killpg):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                killpg(pid, sig)
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.kill(pid, sig)
 
@@ -474,8 +494,9 @@ async def terminate_process(
     proc: asyncio.subprocess.Process | None = None,
     job: WindowsJobObject | None = None,
     grace: float = 5.0,
+    process_group: bool = False,
 ) -> None:
-    """Gracefully stop *pid*, then force-kill (including Windows Job Objects & process trees)."""
+    """Gracefully stop *pid*, then force-kill (including Windows Job Objects & POSIX process groups)."""
     if is_windows():
         try:
             if proc is not None and proc.returncode is None and grace > 0:
@@ -507,29 +528,34 @@ async def terminate_process(
                 job.close()
         return
 
-    if proc is not None and proc.returncode is not None:
-        return
     if not isinstance(pid, int) or pid <= 0:
         return
-    if proc is None and not is_pid_alive(pid):
+    direct_done = proc is not None and proc.returncode is not None
+    pg_alive = process_group and _is_pgid_alive_posix(pid)
+    if direct_done and not pg_alive:
+        return
+    if proc is None and not is_pid_alive(pid) and not pg_alive:
         return
 
-    _terminate_pid_posix(pid, "SIGTERM")
-    if proc is not None:
-        with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
-            await asyncio.wait_for(proc.wait(), timeout=max(0.0, grace))
-        if proc.returncode is not None:
-            return
-    else:
-        end = time.monotonic() + max(0.0, grace)
-        while time.monotonic() < end:
-            if not is_pid_alive(pid):
-                return
-            await asyncio.sleep(0.1)
-    _terminate_pid_posix(pid, "SIGKILL")
+    _terminate_pid_posix(pid, "SIGTERM", process_group=process_group)
+    end = time.monotonic() + max(0.0, grace)
     if proc is not None and proc.returncode is None:
         with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await asyncio.wait_for(proc.wait(), timeout=max(0.0, grace))
+    while time.monotonic() < end:
+        still_direct = (proc.returncode is None) if proc is not None else is_pid_alive(pid)
+        still_pg = process_group and _is_pgid_alive_posix(pid)
+        if not still_direct and not still_pg:
+            return
+        await asyncio.sleep(0.05)
+
+    still_direct = (proc.returncode is None) if proc is not None else is_pid_alive(pid)
+    still_pg = process_group and _is_pgid_alive_posix(pid)
+    if still_direct or still_pg:
+        _terminate_pid_posix(pid, "SIGKILL", process_group=process_group)
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 def request_self_terminate() -> None:

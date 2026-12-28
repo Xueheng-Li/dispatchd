@@ -43,9 +43,10 @@ allow_bins: []
 # disk formatting, irm/iwr|iex, and root/system deletes are also enforced structurally)
 deny_patterns:
   - '(?:^|[;&|\r\n]\s*)(?:[\w.:/\\-]+[/\\])?(?:sudo|su)(?:\.exe)?\b'
-  - '\bgit(?:\.exe)?\s+push\b[^\r\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|-[A-Za-z]*f[A-Za-z]*)\b|\s\+[^\s]+)'
-  - '\bcurl(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
-  - '\bwget(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
+  - '\bgit(?:\.exe)?\s+push\b[^\r\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|--delete|-d|-[A-Za-z]*f[A-Za-z]*)\b|\s[+:][^\s]+)'
+  - '\bcurl(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?|python(?:3(?:\.\d+)?)?(?:\.exe)?|perl(?:\.exe)?|ruby(?:\.exe)?|node(?:\.exe)?|php(?:\.exe)?)\b'
+  - '\bwget(?:\.exe)?\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?|python(?:3(?:\.\d+)?)?(?:\.exe)?|perl(?:\.exe)?|ruby(?:\.exe)?|node(?:\.exe)?|php(?:\.exe)?)\b'
+  - '\b(?:(?:ba|z|da)?sh)\b[^\r\n]*<\s*\(\s*(?:[\w.:/\\-]+[/\\])?(?:curl|wget)\b'
   - '\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\r\n]*\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*(?:[\w.:/\\-]+[/\\])?(?:iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b'
   - '\b(?:iex|invoke-expression)\b[^\r\n]*(?:\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b|\.downloadstring\s*\()'
   - '\.downloadstring\s*\([^\r\n]*\|\s*(?:(?:&|\.)\s+)*(?:iex|invoke-expression)\b'

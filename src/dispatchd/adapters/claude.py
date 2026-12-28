@@ -185,10 +185,20 @@ class ClaudeCodeAdapter:
             if self._pre_tool_use is not None
             else None
         )
+        scrubbed_env = {
+            k: ""
+            for k in os.environ
+            if k.startswith(("DISPATCHD_SERVER_", "DISPATCHD_WEBHOOK_"))
+            or k in ("DISPATCHD_ENV_FILE", "HTTP_AGENT_API_KEY")
+        }
         env = {
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
             "DISPATCHD_SERVER_KEY": "",
             "DISPATCHD_WEBHOOK_SECRET": "",
+            "DISPATCHD_WEBHOOK_URL": "",
+            "DISPATCHD_ENV_FILE": "",
+            "HTTP_AGENT_API_KEY": "",
+            **scrubbed_env,
             **self.config.extra_env,
         }
         if self.cli_auth_file:

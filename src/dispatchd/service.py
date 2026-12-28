@@ -12,6 +12,7 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import time
@@ -92,15 +93,19 @@ _INTERNAL_CONTROL_FILES: frozenset[str] = frozenset({
     "mcp_config.json",
     "restart-request",
     "restart-pending",
+    "dispatchd-restart-request",
+    "dispatchd-restart-pending",
+    "events.jsonl",
+    "seq",
 })
 
 
 def _is_internal_control_file(resolved: Path) -> bool:
-    name = resolved.name
+    name = resolved.name.lower()
     return (
         name in _INTERNAL_CONTROL_FILES
-        or name.startswith("dispatchd.db")
-        or name.endswith((".db-wal", ".db-shm"))
+        or name.startswith(("dispatchd.db", "dispatchd-restart-pending."))
+        or name.endswith((".db", ".db-wal", ".db-shm"))
     )
 
 
@@ -109,6 +114,8 @@ def _safe_open_under_roots(path: str | Path, roots: tuple[Path, ...]) -> bytes:
     raw_p = Path(path).expanduser()
     if raw_p.is_symlink():
         raise TaskError("task_not_found", f"refusing symlink: {raw_p.name}")
+    if _is_internal_control_file(raw_p):
+        raise TaskError("task_forbidden", f"internal control file cannot be read: {raw_p.name}")
     try:
         resolved = raw_p.resolve(strict=True)
     except OSError as exc:
@@ -221,7 +228,8 @@ class CoreTaskService(TaskQueue):
             on_flush=self._publish_trace_frame,
             window_s=TRACE_COALESCE_WINDOW_S,
         )
-        self.trace: TraceBook = trace if trace is not None else TraceBook(None, on_node=self._on_trace_node)
+        trace_conn = getattr(self.store, "conn", None)
+        self.trace: TraceBook = trace if trace is not None else TraceBook(trace_conn, on_node=self._on_trace_node)
 
     # ── Runtime Per-Task CLI Tokens ──
     def issue_cli_token(self, task_id: str, *, base_url: str | None = None) -> tuple[str, Path]:
@@ -662,6 +670,15 @@ class CoreTaskService(TaskQueue):
                 if if_absent:
                     return self._summary(self.tasks[task_id])
                 raise TaskError("task_conflict", f"task already exists: {task_id}")
+        if eta_minutes is not None:
+            if (
+                isinstance(eta_minutes, bool)
+                or not isinstance(eta_minutes, (int, float))
+                or not math.isfinite(float(eta_minutes))
+                or float(eta_minutes) < 0
+            ):
+                raise TaskError("task_bad_request", "eta_minutes must be a non-negative finite number")
+            eta_minutes = float(eta_minutes)
         if reasoning_effort is not None and str(reasoning_effort).strip() != "":
             eff_norm = str(reasoning_effort).strip().lower()
             if eff_norm not in REASONING_EFFORTS:
@@ -678,7 +695,16 @@ class CoreTaskService(TaskQueue):
                     raise TaskError("task_bad_request", "links keys must be non-empty strings")
                 clean_links[k.strip()] = v
         chosen_exec = str(executor or getattr(self.settings, "default_executor", "default") or "default").strip()
-        self.executor_router.require_workdir(chosen_exec, workdir, service=self)
+        if executor is not None and self.executor_adapters and self.get_executor_adapter(chosen_exec) is None:
+            if self.executors is None or self.executors.get(chosen_exec) is None:
+                raise TaskError("task_bad_request", f"unknown executor: {chosen_exec!r}")
+        clean_workdir: str | None = None
+        if workdir is not None and str(workdir).strip() != "":
+            if not isinstance(workdir, str):
+                raise TaskError("task_bad_request", "workdir must be a string path")
+            clean_workdir = workdir.strip()
+            self._validate_workdir(clean_workdir)
+        self.executor_router.require_workdir(chosen_exec, clean_workdir, service=self)
         tid = task_id or new_task_id()
         dep_ids = dependencies.validate(self, depends_on, child_id=tid) if depends_on else []
         try:
@@ -692,7 +718,7 @@ class CoreTaskService(TaskQueue):
                     status="queued",
                     eta_minutes=eta_minutes,
                     preauth=list(preauth or []),
-                    workdir=str(workdir).strip() if workdir else None,
+                    workdir=clean_workdir,
                     conversation_id=conversation_id,
                     conversation_title=conversation_title,
                     butler_id=getattr(self.settings, "user", None) or DEFAULT_OWNER,
@@ -711,6 +737,111 @@ class CoreTaskService(TaskQueue):
             raise TaskError("task_conflict", f"task already exists: {tid}") from exc
         self._schedule()
         return self._summary(t)
+
+    def _validate_workdir(self, workdir: str) -> None:
+        try:
+            wd_real = Path(workdir).expanduser().resolve(strict=False)
+        except OSError as exc:
+            raise TaskError("task_bad_request", f"invalid workdir: {workdir}") from exc
+        if wd_real == wd_real.parent:
+            raise TaskError("task_bad_request", "workdir cannot be filesystem root")
+        roots = getattr(self.settings, "work_roots", ()) or ()
+        if roots:
+            allowed = False
+            for r in roots:
+                try:
+                    if wd_real.is_relative_to(Path(r).expanduser().resolve(strict=False)):
+                        allowed = True
+                        break
+                except OSError:
+                    continue
+            if not allowed:
+                raise TaskError("task_forbidden", f"workdir outside configured work_roots: {workdir}")
+
+    @staticmethod
+    def _validate_reasoning_effort(reasoning_effort: str | None) -> str | None:
+        if reasoning_effort is None or str(reasoning_effort).strip() == "":
+            return None
+        eff_norm = str(reasoning_effort).strip().lower()
+        if eff_norm not in REASONING_EFFORTS:
+            raise TaskError("task_bad_request", f"invalid reasoning_effort: {reasoning_effort!r}")
+        return eff_norm
+
+    def _record_adapter_trace(self, t: Task, ev: Mapping[str, Any]) -> None:
+        ev_kind = str(ev.get("type") or ev.get("kind") or "")
+        if ev_kind == "acp":
+            upd = ev.get("update")
+            if not isinstance(upd, Mapping):
+                return
+            su = str(upd.get("sessionUpdate") or "")
+            if su not in ("tool_call", "tool_call_update"):
+                return
+            tc_id = str(upd.get("toolCallId") or "")
+            if not tc_id:
+                return
+            nid = f"acp-{tc_id}"
+            existing = self.trace.get(t.task_id, nid) or {}
+            raw_status = str(upd.get("status") or existing.get("status") or "running").lower()
+            status = {
+                "completed": "done",
+                "done": "done",
+                "failed": "failed",
+                "error": "failed",
+                "cancelled": "interrupted",
+                "denied": "denied",
+            }.get(raw_status, "running")
+            cls_map = {
+                "execute": "exec",
+                "read": "read",
+                "search": "search",
+                "edit": "edit",
+                "delete": "exec",
+                "move": "exec",
+                "fetch": "web",
+            }
+            raw_kind = str(upd.get("kind") or "").lower()
+            cls_val = cls_map.get(raw_kind) or str(existing.get("cls") or "other")
+            raw_tool = str(upd.get("name") or (upd.get("_meta") or {}).get("toolName") or "").strip()
+            tool_name = (raw_tool or str(existing.get("tool") or raw_kind or "tool"))[:64]
+            raw_title = str(upd.get("title") or "").strip()
+            title = (raw_title or str(existing.get("title") or tool_name))[:200]
+            node: dict[str, Any] = {
+                "id": nid,
+                "kind": "tool",
+                "tool": tool_name,
+                "cls": cls_val,
+                "title": title,
+                "status": status,
+                "round": t.round_no,
+            }
+            if existing.get("started_at") is not None:
+                node["started_at"] = existing["started_at"]
+            if status != "running":
+                node["ended_at"] = time.time()
+            self.trace.put(t.task_id, node)
+        elif ev_kind == "codex":
+            meth = str(ev.get("method") or "")
+            if meth not in ("item/started", "item/completed"):
+                return
+            params = ev.get("params") if isinstance(ev.get("params"), Mapping) else {}
+            item = params.get("item") if isinstance(params.get("item"), Mapping) else {}
+            iid = str(item.get("id") or "")
+            itype = str(item.get("type") or "")
+            if not iid or itype == "agentMessage":
+                return
+            status = "done" if meth == "item/completed" else "running"
+            node = {
+                "id": f"cdx-{iid}",
+                "kind": "tool",
+                "tool": itype[:64] or "tool",
+                "cls": "exec" if "command" in itype.lower() else ("edit" if "file" in itype.lower() else "other"),
+                "title": str(item.get("command") or itype)[:200],
+                "status": status,
+                "round": t.round_no,
+            }
+            if status != "running":
+                node["ended_at"] = time.time()
+            self.trace.put(t.task_id, node)
 
     # ── Execution via ExecutorAdapter ──
     def _resolve_adapter_kind(self, t: Task) -> str:
@@ -738,6 +869,7 @@ class CoreTaskService(TaskQueue):
         )
         self._active_adapters[t.task_id] = adapter
         last_text = ""
+        saw_result = False
         try:
             await adapter.connect()
             await adapter.send(t.brief)
@@ -750,6 +882,7 @@ class CoreTaskService(TaskQueue):
                 if self._closing:
                     return
                 if isinstance(ev, Mapping):
+                    self._record_adapter_trace(t, ev)
                     ev_kind = str(ev.get("type") or ev.get("kind") or "")
                     if ev_kind == "approval_request":
                         decision = await self.evaluate_command_approval(
@@ -771,6 +904,7 @@ class CoreTaskService(TaskQueue):
                             else:
                                 err_msg = str(ev.get("error") or f"executor turn failed ({ev.get('subtype') or 'error'})")
                             raise RuntimeError(err_msg)
+                        saw_result = True
                         txt = str(ev.get("text") or ev.get("result") or ev.get("content") or "")
                         if txt:
                             last_text = txt
@@ -790,6 +924,11 @@ class CoreTaskService(TaskQueue):
                     break
             if self._closing:
                 return
+            if not saw_result and t.status not in ("cancelling", "pausing"):
+                proc = getattr(adapter, "proc", None)
+                rc = getattr(proc, "returncode", None) if proc is not None else None
+                if rc is not None and rc != 0:
+                    raise RuntimeError(f"executor subprocess exited abnormally (exit={rc})")
             if t.status == "cancelling":
                 await self._finish(t, "cancelled")
             elif t.status == "pausing":
@@ -1195,10 +1334,11 @@ class CoreTaskService(TaskQueue):
         t = self._get(task_id)
         if t.status != "paused":
             raise TaskError("task_conflict", f"cannot resume task in state {t.status}")
+        eff = self._validate_reasoning_effort(reasoning_effort)
         if model is not None:
             t.model = model
         if reasoning_effort is not None:
-            t.reasoning_effort = reasoning_effort
+            t.reasoning_effort = eff
         self._queue_resume(t)
         self._schedule()
         return self._summary(t)
@@ -1232,8 +1372,9 @@ class CoreTaskService(TaskQueue):
         t = self._get(task_id)
         if t.status not in RETRYABLE:
             raise TaskError("task_conflict", f"cannot retry task in state {t.status}")
+        eff = self._validate_reasoning_effort(reasoning_effort)
         if reasoning_effort is not None:
-            t.reasoning_effort = reasoning_effort
+            t.reasoning_effort = eff
         t.status = "queued"
         t.summary = None
         t.report_markdown = ""
@@ -1251,9 +1392,10 @@ class CoreTaskService(TaskQueue):
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         t = self._get(task_id)
+        eff = self._validate_reasoning_effort(reasoning_effort)
         t.model = model
         if reasoning_effort is not None:
-            t.reasoning_effort = reasoning_effort
+            t.reasoning_effort = eff
         adapter = self._active_adapters.get(t.task_id)
         if adapter is not None:
             await adapter.set_model(model)
@@ -1264,9 +1406,13 @@ class CoreTaskService(TaskQueue):
         t = self._get(task_id)
         if t.status not in ("queued", "waiting_deps"):
             raise TaskError("task_conflict", "can only change executor for queued or waiting_deps tasks")
-        if not executor:
+        if not executor or not str(executor).strip():
             raise TaskError("task_bad_request", "executor is required")
-        t.executor = str(executor).strip()
+        chosen = str(executor).strip()
+        if self.executor_adapters and self.get_executor_adapter(chosen) is None:
+            if self.executors is None or self.executors.get(chosen) is None:
+                raise TaskError("task_bad_request", f"unknown executor: {chosen!r}")
+        t.executor = chosen
         self._save(t)
         return self._summary(t)
 
@@ -1302,6 +1448,7 @@ class CoreTaskService(TaskQueue):
         msg = str(message or "").strip()
         if not msg:
             raise TaskError("task_bad_request", "followup message cannot be empty")
+        eff = self._validate_reasoning_effort(reasoning_effort)
         if not t.rounds:
             t.rounds.append({
                 "round": 1,
@@ -1317,7 +1464,7 @@ class CoreTaskService(TaskQueue):
         if model is not None:
             t.model = model
         if reasoning_effort is not None:
-            t.reasoning_effort = reasoning_effort
+            t.reasoning_effort = eff
         t.status = "queued"
         t.summary = None
         t.report_markdown = ""
@@ -1380,6 +1527,8 @@ class CoreTaskService(TaskQueue):
         p = Path(str(path or "")).expanduser()
         if not p.is_absolute() or p.is_symlink() or not p.is_file():
             raise TaskError("task_bad_request", f"file does not exist or is symlink: {path}")
+        if _is_internal_control_file(p):
+            raise TaskError("task_forbidden", f"internal control file cannot be registered: {p.name}")
         resolved = p.resolve(strict=True)
         if _is_internal_control_file(resolved):
             raise TaskError("task_forbidden", f"internal control file cannot be registered: {p.name}")
@@ -1419,6 +1568,8 @@ class CoreTaskService(TaskQueue):
     ) -> dict[str, Any]:
         del kwargs
         t = self._get(task_id)
+        if t.status in TERMINAL:
+            raise TaskError("task_conflict", f"cannot submit report for terminal task {t.task_id} ({t.status})")
         clean_summary = self.scrub_text(str(summary or "").strip())
         if not clean_summary:
             raise TaskError("task_bad_request", "summary is required")
@@ -1490,9 +1641,22 @@ class CoreTaskService(TaskQueue):
         plan_step: str | None = None,
         filt: str | None = None,
     ) -> dict[str, Any]:
-        del plan_step, filt
         t = self._get(task_id)
-        return {"task_id": t.task_id, "nodes": self.trace.nodes(t.task_id, since_seq=since_seq)}
+        nodes = self.trace.nodes(t.task_id, since_seq=since_seq)
+        if plan_step:
+            nodes = [n for n in nodes if str(n.get("plan_step") or "") == plan_step]
+        if filt:
+            f_low = filt.strip().lower()
+            nodes = [
+                n
+                for n in nodes
+                if f_low in str(n.get("kind") or "").lower()
+                or f_low in str(n.get("cls") or "").lower()
+                or f_low in str(n.get("status") or "").lower()
+                or f_low in str(n.get("tool") or "").lower()
+                or f_low in str(n.get("title") or "").lower()
+            ]
+        return {"task_id": t.task_id, "nodes": nodes}
 
     def trace_call(self, task_id: str, node_id: str) -> dict[str, Any]:
         t = self._get(task_id)

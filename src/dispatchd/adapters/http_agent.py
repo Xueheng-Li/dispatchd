@@ -149,6 +149,7 @@ class HttpAgentAdapter:
                 json=body,
                 params=params,
                 headers=headers,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=self.config.timeout),
             ) as resp:
                 text = await resp.text()
@@ -156,8 +157,14 @@ class HttpAgentAdapter:
                     data = json.loads(text) if text else {}
                 except ValueError:
                     data = {"raw": text}
-                if resp.status < 400:
+                if 200 <= resp.status < 300:
                     return data if isinstance(data, dict) else {"data": data}
+                if 300 <= resp.status < 400:
+                    raise HttpAgentError(
+                        f"HTTP {resp.status} redirect blocked to prevent credential leakage",
+                        status=resp.status,
+                        code="redirect_blocked",
+                    )
                 err = data.get("error") if isinstance(data, dict) else None
                 msg = err.get("message") if isinstance(err, dict) else None
                 code = err.get("code") if isinstance(err, dict) else None
@@ -236,7 +243,19 @@ class HttpAgentAdapter:
             headers["Last-Event-ID"] = str(self._last_seq)
             params = {"last_seq": str(self._last_seq)}
         url = f"{self.base}{self.config.runs_path}/{self.run_id}/events"
-        async with self._http().get(url, timeout=timeout, headers=headers, params=params) as resp:
+        async with self._http().get(
+            url,
+            timeout=timeout,
+            headers=headers,
+            params=params,
+            allow_redirects=False,
+        ) as resp:
+            if 300 <= resp.status < 400:
+                raise HttpAgentError(
+                    f"SSE HTTP {resp.status} redirect blocked to prevent credential leakage",
+                    status=resp.status,
+                    code="redirect_blocked",
+                )
             if resp.status >= 400:
                 text = await resp.text()
                 raise HttpAgentError(f"SSE HTTP {resp.status}: {text[:200]}", status=resp.status)

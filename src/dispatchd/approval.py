@@ -23,6 +23,7 @@ shells (``cmd /c``, ``powershell``, ``pwsh``):
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import ntpath
 import os
@@ -42,18 +43,35 @@ logger = logging.getLogger("dispatchd.approval")
 _PIPE_TARGET = (
     r"\|\s*(?:(?:&|\.|command|exec|env(?:\s+-\S+)*|nohup)\s+)*"
     r"(?:[\w.:/\\-]+[/\\])?"
-    r"(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?)\b"
+    r"(?:(?:ba|z|da)?sh(?:\.exe)?|iex|invoke-expression|powershell(?:\.exe)?|pwsh(?:\.exe)?|cmd(?:\.exe)?|"
+    r"python(?:3(?:\.\d+)?)?(?:\.exe)?|perl(?:\.exe)?|ruby(?:\.exe)?|node(?:\.exe)?|php(?:\.exe)?)\b"
+)
+
+_PROC_SUBST_DOWNLOAD = (
+    r"\b(?:(?:ba|z|da)?sh)\b[^\r\n]*<\s*\(\s*(?:[\w.:/\\-]+[/\\])?(?:curl|wget)\b"
 )
 
 DEFAULT_DENY_PATTERNS: tuple[str, ...] = (
     r"(?:^|[;&|\r\n]\s*)(?:[\w.:/\\-]+[/\\])?(?:sudo|su)(?:\.exe)?\b",
-    r"\bgit(?:\.exe)?\s+push\b[^\r\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|-[A-Za-z]*f[A-Za-z]*)\b|\s\+[^\s]+)",
+    r"\bgit(?:\.exe)?\s+push\b[^\r\n]*(?:\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|--delete|-d|-[A-Za-z]*f[A-Za-z]*)\b|\s[+:][^\s]+)",
     rf"\bcurl(?:\.exe)?\b[^\r\n]*{_PIPE_TARGET}",
     rf"\bwget(?:\.exe)?\b[^\r\n]*{_PIPE_TARGET}",
+    _PROC_SUBST_DOWNLOAD,
     rf"\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\r\n]*{_PIPE_TARGET}",
     r"\b(?:iex|invoke-expression)\b[^\r\n]*(?:\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b|\.downloadstring\s*\()",
     r"\.downloadstring\s*\([^\r\n]*\|\s*(?:(?:&|\.)\s+)*(?:iex|invoke-expression)\b",
 )
+
+_DEFAULT_DENY_LABELS: dict[str, str] = {
+    DEFAULT_DENY_PATTERNS[0]: "privilege elevation (sudo/su)",
+    DEFAULT_DENY_PATTERNS[1]: "destructive git push (force/delete)",
+    DEFAULT_DENY_PATTERNS[2]: "remote script download-and-execute (curl pipe)",
+    DEFAULT_DENY_PATTERNS[3]: "remote script download-and-execute (wget pipe)",
+    DEFAULT_DENY_PATTERNS[4]: "remote script download-and-execute (process substitution)",
+    DEFAULT_DENY_PATTERNS[5]: "remote script download-and-execute (PowerShell pipe)",
+    DEFAULT_DENY_PATTERNS[6]: "remote script download-and-execute (Invoke-Expression)",
+    DEFAULT_DENY_PATTERNS[7]: "remote script download-and-execute (DownloadString)",
+}
 
 DEFAULT_READONLY_BINS: frozenset[str] = frozenset({
     "ls",
@@ -174,18 +192,31 @@ _WIN_SYS_ROOT_RE = re.compile(
 _POSIX_SYS_ROOTS: frozenset[str] = frozenset({
     "/",
     "/etc",
+    "/private/etc",
     "/usr",
     "/bin",
     "/sbin",
     "/lib",
     "/boot",
     "/var",
+    "/private/var",
     "/system",
     "/library",
+    "/users",
     "/windows",
     "/windows/system32",
     "/windows/syswow64",
+    "~",
+    "$home",
+    "${home}",
 })
+_CRITICAL_SYS_PREFIXES: tuple[str, ...] = (
+    "/etc/",
+    "/private/etc/",
+    "/system/",
+    "/windows/system32/",
+    "/windows/syswow64/",
+)
 
 
 def _cmd_head(token: str) -> str:
@@ -785,7 +816,7 @@ def _expand_commands_and_segments(command: str) -> tuple[list[str], list[str]]:
                         _enqueue(inner_seg, seg_kind, depth + 1)
                     for alt_seg in _deobfuscate_shell_variant(seg, kind):
                         _enqueue(alt_seg, kind, depth + 1)
-                    # Unwrap `eval "<cmd>"` and `env -S "<cmd>"` / `env --split-string="<cmd>"`
+                    # Unwrap `eval "<cmd>"`, `env -S "<cmd>"`, `xargs ... <cmd>`, and `find ... -exec <cmd> ;`
                     toks = _split_tokens_preserving_windows(seg)
                     if toks:
                         h0 = _cmd_head(toks[0])
@@ -799,6 +830,27 @@ def _expand_commands_and_segments(command: str) -> tuple[list[str], list[str]]:
                                 if tok_e.startswith("--split-string="):
                                     _enqueue(tok_e.split("=", 1)[1], kind, depth + 1)
                                     break
+                        elif h0 == "xargs":
+                            idx_x = 1
+                            while idx_x < len(toks) and toks[idx_x].startswith("-"):
+                                opt_x = toks[idx_x]
+                                idx_x += 1
+                                if opt_x == "--":
+                                    break
+                                if opt_x in ("-I", "-L", "-n", "-P", "-s", "-d", "-E", "-R", "-J") and idx_x < len(toks):
+                                    idx_x += 1
+                            if idx_x < len(toks):
+                                _enqueue(" ".join(toks[idx_x:]), kind, depth + 1)
+                        elif h0 == "find":
+                            for idx_f, tok_f in enumerate(toks[1:], 1):
+                                if tok_f in ("-exec", "-execdir", "-ok", "-okdir") and idx_f + 1 < len(toks):
+                                    cmd_parts: list[str] = []
+                                    for sub_t in toks[idx_f + 1 :]:
+                                        if sub_t in (";", "+", r"\;"):
+                                            break
+                                        cmd_parts.append(sub_t)
+                                    if cmd_parts:
+                                        _enqueue(" ".join(cmd_parts), kind, depth + 1)
     return commands, segments
 
 
@@ -879,6 +931,10 @@ def _is_catastrophic_delete_target(raw_arg: str) -> bool:
         low = re.sub(r"/+", "/", norm).rstrip("/").lower()
 
     if low in _POSIX_SYS_ROOTS:
+        return True
+    if any(low.startswith(pref) for pref in _CRITICAL_SYS_PREFIXES):
+        return True
+    if re.match(r"^[a-z]:/windows/(?:system32|syswow64)/", low):
         return True
     if _WIN_DRIVE_ROOT_RE.match(low):
         return True
@@ -979,6 +1035,7 @@ class DefaultApprovalPolicy:
         *,
         deny_patterns: Sequence[str] = DEFAULT_DENY_PATTERNS,
         readonly_bins: Sequence[str] = (),
+        extra_readonly_bins: Sequence[str] = (),
         allow_bins: Sequence[str] = (),
         allow_write_in_workdir: bool = True,
         allowed_write_roots: Sequence[str | Path] = (),
@@ -987,7 +1044,9 @@ class DefaultApprovalPolicy:
     ) -> None:
         self._deny_res = tuple(re.compile(p, re.I) for p in deny_patterns)
         self._custom_readonly_bins = bool(readonly_bins)
-        self._readonly_bins = frozenset(str(b).lower() for b in readonly_bins) or DEFAULT_READONLY_BINS
+        base_ro = frozenset(str(b).lower() for b in readonly_bins) or DEFAULT_READONLY_BINS
+        extra_ro = frozenset(str(b).lower() for b in extra_readonly_bins if str(b).strip())
+        self._readonly_bins = base_ro | extra_ro
         self._allow_bins = frozenset(str(b).lower() for b in allow_bins)
         self._allow_write_in_workdir = bool(allow_write_in_workdir)
         self._allowed_write_roots = tuple(Path(p).expanduser() for p in allowed_write_roots if str(p).strip())
@@ -1001,12 +1060,14 @@ class DefaultApprovalPolicy:
         cfg = data if isinstance(data, Mapping) else {}
         deny = cfg.get("deny_patterns")
         ro = cfg.get("readonly_bins")
+        extra_ro = cfg.get("extra_readonly_bins")
         allow = cfg.get("allow_bins")
         write_roots = cfg.get("allowed_write_roots")
         protected = cfg.get("protected_paths")
         return cls(
             deny_patterns=tuple(deny) if isinstance(deny, (list, tuple)) else DEFAULT_DENY_PATTERNS,
             readonly_bins=tuple(ro) if isinstance(ro, (list, tuple)) else (),
+            extra_readonly_bins=tuple(extra_ro) if isinstance(extra_ro, (list, tuple)) else (),
             allow_bins=tuple(allow) if isinstance(allow, (list, tuple)) else (),
             allow_write_in_workdir=bool(cfg.get("allow_write_in_workdir", True)),
             allowed_write_roots=tuple(write_roots) if isinstance(write_roots, (list, tuple)) else (),
@@ -1025,7 +1086,8 @@ class DefaultApprovalPolicy:
         for cand in expanded_cmds:
             for pat in self._deny_res:
                 if pat.search(cand):
-                    return f"blocked by deny rule: {pat.pattern}"
+                    label = _DEFAULT_DENY_LABELS.get(pat.pattern, "configured deny pattern")
+                    return f"blocked by deny rule: {label}"
         for seg in expanded_segs:
             tokens = _split_tokens_preserving_windows(seg)
             core = _strip_wrappers(tokens)
@@ -1077,13 +1139,94 @@ class DefaultApprovalPolicy:
                                 "--force-with-lease",
                                 "--force-if-includes",
                                 "--mirror",
+                                "--delete",
+                                "-d",
                             )
-                            or arg.startswith(("--force-with-lease=", "+"))
+                            or arg.startswith(("--force-with-lease=", "+", ":"))
                         ):
-                            return "blocked by deny rule: git force push"
+                            return "blocked by deny rule: git force/delete push"
         return None
 
-    def _is_simple_readonly(self, command: str) -> bool:
+    def _reads_protected_path(
+        self,
+        tokens: list[str],
+        *,
+        workdir: str | None = None,
+        cwd: str | None = None,
+    ) -> bool:
+        """Return True if a read-only command targets (or searches across) any protected path."""
+        if not self._protected_paths and not self._protected_raw:
+            return False
+        base_dir = cwd or workdir
+        base_real: Path | None = None
+        if base_dir and not (os.name != "nt" and _looks_like_windows_path(base_dir)):
+            with contextlib.suppress(OSError):
+                base_real = Path(base_dir).expanduser().resolve(strict=False)
+        head = _cmd_head(tokens[0]) if tokens else ""
+        dir_scan_bins = {"rg", "grep", "ag", "findstr", "select-string", "ls", "dir", "get-childitem"}
+
+        candidates: list[str] = []
+        for tok in tokens[1:]:
+            if not tok:
+                continue
+            if tok.startswith("-"):
+                if "=" in tok:
+                    val = tok.split("=", 1)[1].strip()
+                    if val:
+                        candidates.append(val)
+                continue
+            candidates.append(tok)
+
+        # Also catch implicit cwd inside a protected path (e.g. `cat env` with cwd=~/.config/dispatchd)
+        if base_real is not None and self._is_protected(base_real):
+            return True
+
+        for raw_arg in candidates:
+            s = raw_arg.strip().strip("\"'")
+            if not s:
+                continue
+            win_ctx = os.name == "nt" or _looks_like_windows_path(s) or bool(base_dir and _looks_like_windows_path(base_dir))
+            if os.name != "nt" and win_ctx:
+                p_win = _norm_windows_pure(s, base_dir)
+                for raw_prot in self._protected_raw:
+                    if _looks_like_windows_path(raw_prot):
+                        prot_win = _norm_windows_pure(raw_prot, None)
+                        if p_win == prot_win or p_win.is_relative_to(prot_win):
+                            return True
+                        if head in dir_scan_bins and prot_win.is_relative_to(p_win):
+                            return True
+                continue
+            try:
+                p = Path(s).expanduser()
+                if p.is_absolute():
+                    cand_real = p.resolve(strict=False)
+                elif base_real is not None:
+                    cand_real = (base_real / p).resolve(strict=False)
+                elif "/" in s or "\\" in s or s in (".", "..") or s.startswith("~"):
+                    cand_real = p.resolve(strict=False)
+                else:
+                    continue
+            except OSError:
+                continue
+            if self._is_protected(cand_real):
+                return True
+            if head in dir_scan_bins:
+                for prot in self._protected_paths:
+                    try:
+                        prot_real = prot.resolve(strict=False)
+                        if prot_real.is_relative_to(cand_real):
+                            return True
+                    except OSError:
+                        continue
+        return False
+
+    def _is_simple_readonly(
+        self,
+        command: str,
+        *,
+        workdir: str | None = None,
+        cwd: str | None = None,
+    ) -> bool:
         text = command.strip()
         if not text:
             return False
@@ -1099,6 +1242,8 @@ class DefaultApprovalPolicy:
             return False
         tokens = _split_tokens_preserving_windows(text)
         if not tokens:
+            return False
+        if self._reads_protected_path(tokens, workdir=workdir, cwd=cwd):
             return False
         head = _cmd_head(tokens[0])
         args = tokens[1:]
@@ -1241,17 +1386,17 @@ class DefaultApprovalPolicy:
         cwd: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> ApprovalDecision:
-        del task, workdir, cwd, metadata
+        del task, metadata
         cmd = str(command or "").strip()
         if deny_reason := self._matches_deny(cmd):
             return ApprovalDecision("deny", deny_reason, tier="hard_deny")
         if mode == "bypassPermissions":
             return ApprovalDecision("allow", "permission mode: bypassPermissions", tier="mode")
         if mode == "plan":
-            if self._is_simple_readonly(cmd):
+            if self._is_simple_readonly(cmd, workdir=workdir, cwd=cwd):
                 return ApprovalDecision("allow", "read-only command in plan mode", tier="readonly")
             return ApprovalDecision("deny", "permission mode: plan (read-only)", tier="mode")
-        if self._is_simple_readonly(cmd):
+        if self._is_simple_readonly(cmd, workdir=workdir, cwd=cwd):
             return ApprovalDecision("allow", "read-only command", tier="readonly")
         if self._is_allow_listed(cmd):
             return ApprovalDecision("allow", "configured allow_bins command", tier="policy")
