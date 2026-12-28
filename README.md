@@ -40,6 +40,9 @@ pip install dispatchd
 
 # 按需安装 Claude Code SDK 可选扩展
 pip install "dispatchd[claude]"
+
+# 按需安装飞书动态进度卡桥接扩展（免公网域名）
+pip install "dispatchd[feishu]"
 ```
 
 从本地源码目录以可编辑方式安装：
@@ -95,6 +98,7 @@ dispatchd approval 1 once --version 1
 |:--|:--|:--|
 | **OpenClaw MCP 挂载** | 在 `openclaw.json` 或经 `openclaw mcp set` 挂载 `9+1` 主管侧 `streamable-http` MCP | [examples/openclaw-mcp/](examples/openclaw-mcp/README.md) |
 | **Hermes Agent MCP 挂载** | 在 `~/.hermes/config.yaml` 用 `${DISPATCHD_SERVER_KEY}` 挂载 `/mcp/supervisor/` 并附派工指令片段 | [examples/hermes-mcp/](examples/hermes-mcp/README.md) |
+| **飞书动态进度卡插件（`dispatchd[feishu]`）** | 订阅 `/v1/events` SSE 原地刷新飞书 Card JSON 2.0 动态进度卡，内置与 Hermes 共用零冲突的默认 `push` 模式及免公网长连接 `interactive` 审批控制模式 | [docs/feishu-cards.md](docs/feishu-cards.md) |
 | **飞书 / Slack Webhook 加交互审批卡片** | 校验 `X-Dispatchd-Signature` 签名，渲染飞书 2.0 交互卡片与 Slack Block Kit 按钮并按 `gate_version` 乐观锁回写放行 | [examples/chat-webhook-cards/](examples/chat-webhook-cards/README.md) |
 | **单会话 ACP 与 `dispatchd` 控制面对照演示** | 并排实跑单会话 stdio ACP 与 `dispatchd` 控制面，直观展示 DAG 交接、确定性审批、中途纠偏、Webhook 与持久化 | [examples/acp-control-plane-demo/](examples/acp-control-plane-demo/README.md) |
 

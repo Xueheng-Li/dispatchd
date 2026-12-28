@@ -46,11 +46,15 @@ to maintain.
      with optimistic locking (`gate_version`) and audit logging.
    - Signed HTTP Webhook (`X-Dispatchd-Signature`) and chat webhook sinks.
 
-5. **Cross-Platform Daemon Operations & Minimal Integration Examples**
-   - Portable macOS `launchd` and Linux `systemd` user-service templates,
-     standard `XDG_DATA_HOME` / `DISPATCHD_DATA_DIR` paths, clean
-     `pyproject.toml` packaging, and minimal headless integration examples
-     (MCP configs, webhook card bridges).
+5. **Cross-Platform Daemon Operations, Minimal Examples & Optional Chat Card Bridges**
+   - Portable macOS `launchd`, Linux `systemd`, and Windows Task Scheduler
+     user-service templates, standard `XDG_DATA_HOME` / `DISPATCHD_DATA_DIR`
+     paths, clean `pyproject.toml` packaging, and minimal headless integration
+     examples (MCP configs, webhook card bridges).
+   - Thin, opt-in chat-card bridge extras (such as `dispatchd[feishu]`) that
+     install chat SDKs strictly as optional extras without polluting core
+     dependencies, consume only the public HTTP REST + SSE `/v1/events` API,
+     and keep the scheduler kernel completely headless.
 
 ## Out of Scope (PRs Will Be Declined)
 
@@ -71,7 +75,7 @@ separate repositories consuming `dispatchd`'s HTTP+SSE API or five plugin
 
 ## 中文范围声明摘要
 
-`dispatchd` 专注**无头多执行者后台任务控制面**。以下五类贡献欢迎提交 PR：标准 ACP 与多执行者适配器改进、确定性审批门禁加固、跨平台守护进程模板（macOS / Linux）、签名 Webhook 与聊天审批桥接示例、测试与文档完善。
+`dispatchd` 专注**无头多执行者后台任务控制面**。以下五类贡献欢迎提交 PR：标准 ACP 与多执行者适配器改进、确定性审批门禁加固、跨平台守护进程模板（macOS / Linux / Windows）、不污染核心依赖的可选聊天卡片桥接插件（如基于公开 HTTP REST + SSE 接口的 `dispatchd[feishu]`）与签名 Webhook 示例、测试与文档完善。
 
 以下类别明确属于范围之外，相关 PR 将直接拒收：桌面图形界面（GUI）、网页看板与后台管理界面、终端 TUI 面板或 `tmux` 复用器、Git 工作树与 PR 自动审查机器人、个人语音管家或日程/会议/记忆专属子系统、依赖大模型猜测的审批逻辑，以及硬编码个人路径或私有代理的配置。如需人机界面或业务定制，请在外围仓库消费 `dispatchd` 的 HTTP+SSE 接口或通过五组 `Protocol` 插件协议反向依赖接入。
 
@@ -79,8 +83,9 @@ separate repositories consuming `dispatchd`'s HTTP+SSE API or five plugin
 
 - **v0.1**: Headless kernel, standard ACP / Claude / Codex / HTTP adapters,
   9+1 supervisor MCP, 4-tool executor MCP + `dispatchd-cli`, deterministic
-  approval shortlist, HMAC webhooks, cross-platform daemon templates, and
-  five-minute integration examples.
+  approval shortlist, HMAC webhooks, cross-platform daemon templates, optional
+  `dispatchd[feishu]` live progress card bridge, and five-minute integration
+  examples.
 - **v0.2 (planned optional extra)**: `dispatchd[vault]` for local Fernet `0600`
   blind credential execution and exact-byte secret scrubbing.
 - **v0.3 (deferred)**: Optional workflow DAG orchestration and recurring

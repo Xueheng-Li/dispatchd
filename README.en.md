@@ -64,6 +64,9 @@ pip install dispatchd
 
 # Optional Claude Code SDK adapter support
 pip install "dispatchd[claude]"
+
+# Optional Feishu live progress card bridge (no public server required)
+pip install "dispatchd[feishu]"
 ```
 
 From a local source checkout:
@@ -124,6 +127,7 @@ self-test script verified against a live `dispatchd` server:
 |:--|:--|:--|
 | **OpenClaw MCP** | Mount the 9+1 compact supervisor MCP (`streamable-http`) in `openclaw.json` or via `openclaw mcp set` | [examples/openclaw-mcp/](examples/openclaw-mcp/README.md) |
 | **Hermes Agent MCP** | Mount `/mcp/supervisor/` in `~/.hermes/config.yaml` using `${DISPATCHD_SERVER_KEY}` plus delegation prompt snippet | [examples/hermes-mcp/](examples/hermes-mcp/README.md) |
+| **Feishu Live Progress Cards (`dispatchd[feishu]`)** | Subscribe to `/v1/events` SSE and refresh Feishu Card JSON 2.0 progress cards in place; supports Hermes-safe `push` mode (default, zero WS conflict) and zero-public-URL `interactive` WebSocket button controls | [docs/feishu-cards.md](docs/feishu-cards.md) |
 | **Feishu / Slack Webhook + Interactive Approval Cards** | Verify `X-Dispatchd-Signature`, render Feishu Schema 2.0 & Slack Block Kit approval cards, and resolve gates with `gate_version` optimistic locking | [examples/chat-webhook-cards/](examples/chat-webhook-cards/README.md) |
 | **Single-Session ACP vs `dispatchd` Control Plane** | Side-by-side runnable demo contrasting raw stdio ACP CLI execution with DAG handoff, approval gates, steering, webhooks, and SQLite persistence | [examples/acp-control-plane-demo/](examples/acp-control-plane-demo/README.md) |
 
