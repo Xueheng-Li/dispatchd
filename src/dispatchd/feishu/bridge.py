@@ -7,6 +7,8 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
+import stat
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
@@ -115,6 +117,10 @@ class FeishuProgressBridge:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._semaphore = asyncio.Semaphore(config.max_concurrent_updates)
         self._heartbeat_task: asyncio.Task[Any] | None = None
+        self._ws_watch_task: asyncio.Task[Any] | None = None
+        self._ws_watch_interval: float = 1.0
+        self._ws_max_restarts: int = 3
+        self._ws_restart_backoff: float = 1.5
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         # Overview card mode state (sleeping timer separated from serialized lock-held I/O)
@@ -134,6 +140,8 @@ class FeishuProgressBridge:
         self.patches_skipped_dedupe: int = 0
         self.pruned_mappings: int = 0
         self.ws_started: bool = False
+        self.ws_restarts: int = 0
+        self.ws_error: BaseException | None = None
         self.auth_halted: bool = False
 
         self._scope_fingerprint = self._compute_scope_fingerprint()
@@ -175,10 +183,28 @@ class FeishuProgressBridge:
     # ── Optional Destination-Scoped Message-ID Mapping Persistence ──
     def _load_state_file(self) -> None:
         sf = self.config.state_file
-        if sf is None or not sf.is_file():
+        if sf is None:
+            return
+        if sf.is_symlink() or sf.parent.is_symlink():
+            logger.warning("refusing to load symlink Feishu bridge state file %s", sf)
+            return
+        if not sf.exists():
             return
         try:
-            raw = json.loads(sf.read_text(encoding="utf-8"))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(sf, flags)
+            try:
+                st_info = os.fstat(fd)
+                if not stat.S_ISREG(st_info.st_mode):
+                    logger.warning("refusing non-regular Feishu bridge state file %s", sf)
+                    return
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    fd = -1
+                    raw = json.loads(fh.read())
+            finally:
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
         except (OSError, ValueError) as exc:
             logger.warning("ignoring unreadable Feishu bridge state file %s: %s", sf, exc)
             return
@@ -207,6 +233,9 @@ class FeishuProgressBridge:
         sf = self.config.state_file
         if sf is None:
             return
+        if sf.is_symlink() or sf.parent.is_symlink():
+            logger.warning("refusing to persist Feishu bridge state file through symlink %s", sf)
+            return
         payload = {
             "version": _STATE_FILE_VERSION,
             "scope_fingerprint": self._scope_fingerprint,
@@ -219,7 +248,11 @@ class FeishuProgressBridge:
             "updated_at": self._wall(),
         }
         try:
-            atomic_write_private_text(sf, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            atomic_write_private_text(
+                sf,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                reject_symlink=True,
+            )
         except OSError as exc:
             logger.warning("failed persisting Feishu bridge state file %s: %s", sf, exc)
 
@@ -294,11 +327,20 @@ class FeishuProgressBridge:
                 "Feishu bridge started in interactive mode with empty ALLOWED_FEISHU_USERS; "
                 "all card button clicks will be rejected fail-closed until ALLOWED_FEISHU_USERS is configured."
             )
-        self.action_dispatcher = CardActionDispatcher(
-            self.config,
-            self.control_client,
-            on_action_applied=self._on_ws_action_applied,
-        )
+        if self.action_dispatcher is None:
+            self.action_dispatcher = CardActionDispatcher(
+                self.config,
+                self.control_client,
+                on_action_applied=self._on_ws_action_applied,
+            )
+        self._launch_ws_listener()
+
+    def _launch_ws_listener(self) -> None:
+        assert self.action_dispatcher is not None
+        if self._ws_listener is not None:
+            with contextlib.suppress(Exception):
+                self._ws_listener.stop()
+            self._ws_listener = None
         if self._ws_listener_factory is not None:
             self._ws_listener = self._ws_listener_factory(self.config, self.action_dispatcher)
         else:
@@ -314,7 +356,49 @@ class FeishuProgressBridge:
                 self._ws_listener = None
                 self.ws_started = False
                 raise RuntimeError(f"Feishu WebSocket listener failed to start: {start_err or 'timeout'}")
+        self.ws_error = None
         self.ws_started = True
+
+    async def _ws_watchdog_loop(self) -> None:
+        """Monitor interactive WS listener thread health and attempt bounded recovery on exit."""
+        interval = max(0.05, float(self._ws_watch_interval))
+        while not self._stop_event.is_set() and not self.auth_halted:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            ws = self._ws_listener
+            if ws is None or not hasattr(ws, "is_alive"):
+                continue
+            if ws.is_alive:
+                continue
+            err = getattr(ws, "start_error", None) or RuntimeError("Feishu WebSocket listener exited unexpectedly")
+            logger.error("Feishu WebSocket listener exited unexpectedly (%s); attempting bounded recovery", err)
+            recovered = False
+            for attempt in range(1, max(0, int(self._ws_max_restarts)) + 1):
+                if self._stop_event.is_set() or self.auth_halted:
+                    return
+                delay = max(0.05, float(self._ws_restart_backoff) * (2 ** (attempt - 1)))
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    await asyncio.to_thread(self._launch_ws_listener)
+                    self.ws_restarts += 1
+                    logger.info("Feishu WebSocket listener recovered on attempt %d", attempt)
+                    recovered = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    err = exc
+                    logger.error("Feishu WebSocket listener recovery attempt %d failed: %s", attempt, exc)
+            if not recovered:
+                self.ws_error = err if isinstance(err, BaseException) else RuntimeError(str(err))
+                self.ws_started = False
+                self._stop_event.set()
+                return
 
     def _on_sse_connected(self) -> None:
         if self.api_client.sse_reconnects > 0:
@@ -326,9 +410,12 @@ class FeishuProgressBridge:
         """Run the SSE consumer, heartbeat loop, and (in interactive mode) WS listener until stopped."""
         self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
+        self.ws_error = None
         self._start_ws_if_interactive()
         if self.config.heartbeat_seconds > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="feishu-heartbeat")
+        if self.config.mode == "interactive" and self._ws_listener is not None:
+            self._ws_watch_task = asyncio.create_task(self._ws_watchdog_loop(), name="feishu-ws-watchdog")
         try:
             async for ev_name, payload in self.api_client.iter_events(
                 stop_event=self._stop_event,
@@ -341,12 +428,19 @@ class FeishuProgressBridge:
                     break
         finally:
             await self.aclose()
+        if self.ws_error is not None:
+            raise RuntimeError(f"Feishu WebSocket listener stopped unexpectedly: {self.ws_error}") from self.ws_error
 
     def request_stop(self) -> None:
         self._stop_event.set()
 
     async def aclose(self) -> None:
         self._stop_event.set()
+        if self._ws_watch_task is not None and not self._ws_watch_task.done():
+            self._ws_watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._ws_watch_task
+        self._ws_watch_task = None
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -526,15 +620,26 @@ class FeishuProgressBridge:
             prev_status = existing.last_status or str(existing.summary.get("status") or "")
             status_changed = prev_status != status
             reopened = existing.terminal_observed_at is not None and status not in TERMINAL_STATUSES
-            if reopened:
-                existing.terminal_observed_at = None
+            terminal_updated = (
+                status in TERMINAL_STATUSES
+                and existing.terminal_observed_at is not None
+                and (
+                    (item.get("round") is not None and item.get("round") != existing.summary.get("round"))
+                    or (item.get("finished_at") is not None and item.get("finished_at") != existing.summary.get("finished_at"))
+                    or (item.get("summary") is not None and item.get("summary") != existing.summary.get("summary"))
+                    or (item.get("error") is not None and item.get("error") != existing.summary.get("error"))
+                )
+            )
+            if reopened or terminal_updated:
+                existing.terminal_observed_at = self._mono() if status in TERMINAL_STATUSES else None
                 existing.terminal_flushed = False
                 existing.terminal_hydrated = False
                 existing.terminal_hydrate_attempts = 0
                 existing.detail = None
-                existing.reopened_needs_save = True
+                if reopened:
+                    existing.reopened_needs_save = True
 
-            if existing.terminal_flushed and existing.terminal_hydrated and not status_changed:
+            if existing.terminal_flushed and existing.terminal_hydrated and not status_changed and not terminal_updated:
                 continue
 
             existing.summary = item
@@ -544,6 +649,7 @@ class FeishuProgressBridge:
             immediate = (
                 status_changed
                 or reopened
+                or terminal_updated
                 or existing.message_id is None
                 or (status in TERMINAL_STATUSES and (not existing.terminal_flushed or not existing.terminal_hydrated))
             )
@@ -772,6 +878,7 @@ class FeishuProgressBridge:
                         "seq",
                         "title",
                         "status",
+                        "round",
                         "executor",
                         "model",
                         "started_at",
@@ -824,6 +931,8 @@ class FeishuProgressBridge:
         detail_qs = len((st.detail or {}).get("questions") or []) if isinstance(st.detail, Mapping) else 0
         key_obj = {
             "status": s.get("status"),
+            "round": s.get("round"),
+            "finished_at": s.get("finished_at"),
             "title": s.get("title"),
             "executor": s.get("executor"),
             "model": s.get("model"),
@@ -1126,11 +1235,27 @@ class FeishuProgressBridge:
             if self.auth_halted:
                 return
             if self._overview_message_id is None:
+                idem = f"{self._scope_fingerprint[:16]}:overview:{int(self._started_wall)}"
                 res = await self.transport.send_card(
                     self.config.target,
                     card,
-                    idempotency_key=f"{self._scope_fingerprint[:16]}:overview:{int(self._started_wall)}",
+                    idempotency_key=idem,
                 )
+                if not res.ok and res.oversized:
+                    compact_budget = max(MIN_CARD_BYTES, min(self.config.max_card_bytes // 2, 8_192))
+                    card = render_overview_card(
+                        ordered,
+                        mode=self.config.mode,
+                        brand_name=self.config.brand_name,
+                        now=self._wall(),
+                        max_card_bytes=compact_budget,
+                    )
+                    rendered = serialize_card_json(card)
+                    res = await self.transport.send_card(
+                        self.config.target,
+                        card,
+                        idempotency_key=idem,
+                    )
                 if res.ok and res.message_id:
                     self._overview_message_id = res.message_id
                     self._overview_last_json = rendered
@@ -1142,6 +1267,17 @@ class FeishuProgressBridge:
                     self.auth_halted = True
             else:
                 pres = await self.transport.patch_card(self._overview_message_id, card)
+                if not pres.ok and pres.oversized:
+                    compact_budget = max(MIN_CARD_BYTES, min(self.config.max_card_bytes // 2, 8_192))
+                    card = render_overview_card(
+                        ordered,
+                        mode=self.config.mode,
+                        brand_name=self.config.brand_name,
+                        now=self._wall(),
+                        max_card_bytes=compact_budget,
+                    )
+                    rendered = serialize_card_json(card)
+                    pres = await self.transport.patch_card(self._overview_message_id, card)
                 if pres.ok:
                     self._overview_last_json = rendered
                     self._overview_last_fingerprint = fp

@@ -842,26 +842,26 @@ def _api_call(ns: argparse.Namespace, method: str, path: str, body: dict[str, An
 def _cmd_feishu_bridge(ns: argparse.Namespace) -> int:
     import logging
 
-    env_file = getattr(ns, "env_file", None) or os.environ.get("DISPATCHD_ENV_FILE") or None
-    if env_file:
-        load_env_file(env_file)
-
-    level_name = str(getattr(ns, "log_level", "info") or "info").upper()
-    level_val = getattr(logging, level_name, logging.INFO)
-    # Keep root and HTTP/WebSocket dependency loggers at WARNING so --log-level debug
-    # never prints ephemeral WebSocket handshake URLs, query tickets, or auth headers.
-    logging.basicConfig(
-        level=logging.WARNING,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    logging.getLogger("dispatchd").setLevel(level_val)
-    for noisy in ("websockets", "websockets.client", "websockets.protocol", "httpx", "httpcore", "urllib3", "lark_oapi"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-
-    from ..feishu import load_feishu_bridge_config, run_feishu_bridge
-    from ..feishu.transport import import_lark_oapi
-
     try:
+        env_file = getattr(ns, "env_file", None) or os.environ.get("DISPATCHD_ENV_FILE") or None
+        if env_file:
+            load_env_file(env_file)
+
+        level_name = str(getattr(ns, "log_level", "info") or "info").upper()
+        level_val = getattr(logging, level_name, logging.INFO)
+        # Keep root and HTTP/WebSocket dependency loggers at WARNING so --log-level debug
+        # never prints ephemeral WebSocket handshake URLs, query tickets, or auth headers.
+        logging.basicConfig(
+            level=logging.WARNING,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        )
+        logging.getLogger("dispatchd").setLevel(level_val)
+        for noisy in ("websockets", "websockets.client", "websockets.protocol", "httpx", "httpcore", "urllib3", "lark_oapi"):
+            logging.getLogger(noisy).setLevel(logging.WARNING)
+
+        from ..feishu import load_feishu_bridge_config, run_feishu_bridge
+        from ..feishu.transport import import_lark_oapi
+
         cfg = load_feishu_bridge_config(
             dispatchd_url=ns.url,
             dispatchd_server_key=ns.server_key,
@@ -882,7 +882,7 @@ def _cmd_feishu_bridge(ns: argparse.Namespace) -> int:
         )
         cfg.validate(require_credentials=True, require_target=True)
         import_lark_oapi()
-    except (ImportError, ValueError) as exc:
+    except (ImportError, ValueError, FileNotFoundError, PermissionError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

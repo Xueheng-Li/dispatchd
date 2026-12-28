@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import inspect
 import json
 import logging
 import urllib.parse
@@ -337,23 +338,38 @@ def create_core_router(
     @router.post("/v1/tasks/{ref}/approval")
     async def approval(ref: str, request: Request) -> Any:
         body = await read_json_body(request)
+        via = (
+            (str(body.get("via") or "").strip()[:40] or h.approval_via)
+            if h.approval_via == "api"
+            else h.approval_via
+        )
+        kwargs: dict[str, Any] = {
+            "via": via,
+            "version": parse_opt_gate_version(body),
+        }
+        raw_actor = str(body.get("actor") or "").strip()[:120]
+        if raw_actor and "actor" in inspect.signature(service.answer_approval).parameters:
+            kwargs["actor"] = raw_actor
         return await service.answer_approval(
             service.resolve(ref),
             str(body.get("choice") or ""),
             body.get("approval_id") or None,
-            via=h.approval_via,
-            version=parse_opt_gate_version(body),
+            **kwargs,
         )
 
     @router.post("/v1/tasks/{ref}/answer")
     async def answer(ref: str, request: Request) -> Any:
         body = await read_json_body(request)
+        kwargs: dict[str, Any] = {"version": parse_opt_gate_version(body)}
+        raw_actor = str(body.get("actor") or "").strip()[:120]
+        if raw_actor and "actor" in inspect.signature(service.answer_question).parameters:
+            kwargs["actor"] = raw_actor
         return await service.answer_question(
             service.resolve(ref),
             str(body.get("answer") or ""),
             body.get("question_id") or None,
             body.get("via") or None,
-            version=parse_opt_gate_version(body),
+            **kwargs,
         )
 
     @router.post("/v1/tasks/{ref}/retry")

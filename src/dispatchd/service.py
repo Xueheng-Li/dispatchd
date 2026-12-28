@@ -1062,6 +1062,7 @@ class CoreTaskService(TaskQueue):
         *,
         via: str = "api",
         version: int | None = None,
+        actor: str | None = None,
     ) -> dict[str, Any]:
         t = self._get(task_id)
         if choice not in ("once", "deny"):
@@ -1083,6 +1084,7 @@ class CoreTaskService(TaskQueue):
         if t.status == "waiting_approval":
             t.status = "running"
         self._save(t)
+        resolved_actor = str(actor or "").strip()[:120] or self._owner_label()
         self.store.append_audit({
             "ts": time.time(),
             "task_id": t.task_id,
@@ -1091,9 +1093,9 @@ class CoreTaskService(TaskQueue):
             "gate_version": cur_ver,
             "choice": choice,
             "via": str(via or "api"),
-            "actor": self._owner_label(),
+            "actor": resolved_actor,
         })
-        fut.set_result((choice, f"resolved by {self._owner_label()}"))
+        fut.set_result((choice, f"resolved by {resolved_actor}"))
         self._emit(t, "approval_resolved")
         return {"ok": True, "task_id": t.task_id, "approval_id": cur_aid, "choice": choice}
 
@@ -1244,8 +1246,8 @@ class CoreTaskService(TaskQueue):
         via: str | None = None,
         *,
         version: int | None = None,
+        actor: str | None = None,
     ) -> dict[str, Any]:
-        del via
         t = self._get(task_id)
         ans = str(answer or "").strip()
         if not ans:
@@ -1265,12 +1267,25 @@ class CoreTaskService(TaskQueue):
         timer = self._q_timers.pop(qid, None)
         if timer is not None and not timer.done():
             timer.cancel()
+        resolved_actor = str(actor or "").strip()[:120] or self._owner_label()
+        resolved_via = str(via or "api").strip()[:40] or "api"
         q["answer"] = ans
         q["status"] = "answered"
         q["answered_at"] = time.time()
+        q["answered_by"] = resolved_actor
+        q["via"] = resolved_via
         if t.status == "waiting_answer":
             t.status = "running"
         self._save(t)
+        self.store.append_audit({
+            "ts": time.time(),
+            "task_id": t.task_id,
+            "kind": "question_resolution",
+            "question_id": qid,
+            "gate_version": q.get("gate_version"),
+            "via": resolved_via,
+            "actor": resolved_actor,
+        })
         ev = self._q_events.get(qid)
         if ev is not None:
             ev.set()

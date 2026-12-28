@@ -487,11 +487,13 @@ async def test_v011_medium_http_redirect_claude_scrub_root_path_and_cli_validati
             r_eff = await c.post(f"/v1/tasks/{tid}/retry", headers={"Authorization": "Bearer k"}, json={"reasoning_effort": "bogus"})
             assert r_eff.status_code == 400
 
+    from dispatchd import __version__
+
     # 4. CLI --version works and invalid config returns exit 1 cleanly without raw traceback
     with pytest.raises(SystemExit) as se:
         cli_main(["--version"])
     assert se.value.code == 0
-    assert "0.1.1" in capsys.readouterr().out
+    assert __version__ in capsys.readouterr().out
 
     rc_bad = cli_main(["serve", "--config", str(tmp_path / "does_not_exist.yaml")])
     err_txt = capsys.readouterr().err

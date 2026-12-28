@@ -10,6 +10,7 @@ import asyncio
 import importlib
 import logging
 import random
+import threading
 import uuid as uuid_lib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -158,25 +159,31 @@ class LarkSdkTransport:
         self._client_factory = client_factory
         self._client: Any = None
         self._lark: Any = None
+        self._sdk_lock = threading.Lock()
 
     def _ensure_sdk(self) -> tuple[Any, Any]:
         if self._client is not None and self._lark is not None:
             return self._lark, self._client
-        lark = import_lark_oapi()
-        self._lark = lark
-        if self._client_factory is not None:
-            self._client = self._client_factory()
-        else:
-            # Keep SDK logging at WARNING so tokens/credentials are never logged at INFO/DEBUG.
-            self._client = (
-                lark.Client.builder()
-                .app_id(self._app_id)
-                .app_secret(self._app_secret)
-                .domain(self._domain)
-                .log_level(lark.LogLevel.WARNING)
-                .build()
+        with self._sdk_lock:
+            if self._client is not None and self._lark is not None:
+                return self._lark, self._client
+            lark = import_lark_oapi()
+            client = (
+                self._client_factory()
+                if self._client_factory is not None
+                else (
+                    # Keep SDK logging at WARNING so tokens/credentials are never logged at INFO/DEBUG.
+                    lark.Client.builder()
+                    .app_id(self._app_id)
+                    .app_secret(self._app_secret)
+                    .domain(self._domain)
+                    .log_level(lark.LogLevel.WARNING)
+                    .build()
+                )
             )
-        return self._lark, self._client
+            self._lark = lark
+            self._client = client
+            return self._lark, self._client
 
     def _send_once_sync(self, target: FeishuTarget, card_json: str, msg_uuid: str | None) -> SendCardResult:
         _lark, client = self._ensure_sdk()

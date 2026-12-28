@@ -193,6 +193,9 @@ class CardActionDispatcher:
         if not self._try_reserve_event(event_id):
             return _toast_dict("warning", "重复点击已忽略")
 
+        raw_actor = fields["open_id"] or fields["user_id"] or fields["union_id"]
+        actor_label = f"feishu:{raw_actor}" if raw_actor else None
+
         committed = False
         try:
             if action == "approve":
@@ -201,6 +204,8 @@ class CardActionDispatcher:
                     choice=choice,
                     approval_id=approval_id,
                     gate_version=gate_version,
+                    actor=actor_label,
+                    via="feishu_card",
                 )
                 if status_code == 200:
                     committed = True
@@ -218,6 +223,8 @@ class CardActionDispatcher:
                     answer=answer,
                     question_id=question_id,
                     gate_version=gate_version,
+                    actor=actor_label,
+                    via="feishu_card",
                 )
                 if status_code == 200:
                     committed = True
@@ -305,6 +312,7 @@ class LarkWsCardListener:
         self._ws_client: Any = None
         self._stop_event = threading.Event()
         self._started = threading.Event()
+        self._exited = threading.Event()
         self.start_error: BaseException | None = None
 
     def build_event_handler(self) -> Any:
@@ -394,20 +402,35 @@ class LarkWsCardListener:
                 except Exception:  # noqa: BLE001
                     pass
                 cur_loop.close()
+            self._exited.set()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
         self._started.clear()
+        self._exited.clear()
         self.start_error = None
         self._thread = threading.Thread(target=self._run_thread, name="dispatchd-feishu-ws", daemon=True)
         self._thread.start()
 
-    def wait_ready(self, *, timeout: float = 2.0) -> bool:
-        """Wait until the WS listener thread has initialized (or recorded ``start_error``)."""
-        ready = self._started.wait(timeout=timeout)
-        return bool(ready and self.start_error is None)
+    def wait_ready(self, *, timeout: float = 2.0, startup_grace: float = 0.25) -> bool:
+        """Wait until the WS listener thread has initialized and survived its startup grace window.
+
+        Returns False if initialization times out, raises during startup, or exits
+        immediately after entering ``ws_client.start()``.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if not self._started.wait(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        grace = min(max(0.0, float(startup_grace)), max(0.0, deadline - time.monotonic()))
+        if grace > 0.0:
+            self._exited.wait(timeout=grace)
+        if self._exited.is_set() or self.start_error is not None or not self.is_alive:
+            if self.start_error is None and not self._stop_event.is_set():
+                self.start_error = RuntimeError("Feishu WebSocket listener exited immediately after start")
+            return False
+        return True
 
     @property
     def is_alive(self) -> bool:

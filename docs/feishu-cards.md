@@ -1,6 +1,6 @@
 # 飞书动态进度卡插件指南（`dispatchd[feishu]`）
 
-[返回中文首页](../README.zh-CN.md) | [English README](../README.md)
+[返回中文首页](../README.md) | [English README](../README.en.md)
 
 `dispatchd[feishu]` 是 `dispatchd` 官方维护的可选扩展插件。它不修改核心调度内核，也不引入前端页面或公网服务器，而是通过订阅 `dispatchd` 公开的 HTTP REST 与 SSE `/v1/events` 接口，在飞书单聊或群聊中实时原地刷新 **Feishu Card JSON 2.0** 动态进度卡。因此，无论是课堂教学还是日常后台派工，你都可以直接在飞书里查看外部智能体（Claude Code、Codex、Gemini CLI、OpenCode、CodeBuddy 等）的运行状态、已用时长、步骤轨迹与终态交付结果。
 
@@ -33,7 +33,7 @@ pip install "dispatchd[feishu]"
 pip install -e ".[feishu,dev]"
 ```
 
-确认本地 `dispatchd` 守护进程已启动并设置了 `DISPATCHD_SERVER_KEY`（详见 [README.zh-CN.md](../README.zh-CN.md)）：
+确认本地 `dispatchd` 守护进程已启动并设置了 `DISPATCHD_SERVER_KEY`（详见 [README.md](../README.md)）：
 
 ```bash
 export DISPATCHD_SERVER_KEY="change-me-local-secret"

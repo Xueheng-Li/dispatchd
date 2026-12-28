@@ -343,11 +343,19 @@ class DispatchdControlClient:
         choice: str,
         approval_id: str,
         gate_version: int,
+        actor: str | None = None,
+        via: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        return self._post(
-            f"/v1/tasks/{_quote_ref(task_id)}/approval",
-            {"choice": choice, "approval_id": approval_id, "gate_version": int(gate_version)},
-        )
+        body: dict[str, Any] = {
+            "choice": choice,
+            "approval_id": approval_id,
+            "gate_version": int(gate_version),
+        }
+        if actor:
+            body["actor"] = str(actor)
+        if via:
+            body["via"] = str(via)
+        return self._post(f"/v1/tasks/{_quote_ref(task_id)}/approval", body)
 
     def answer_question(
         self,
@@ -356,11 +364,19 @@ class DispatchdControlClient:
         answer: str,
         question_id: str,
         gate_version: int,
+        actor: str | None = None,
+        via: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        return self._post(
-            f"/v1/tasks/{_quote_ref(task_id)}/answer",
-            {"answer": answer, "question_id": question_id, "gate_version": int(gate_version)},
-        )
+        body: dict[str, Any] = {
+            "answer": answer,
+            "question_id": question_id,
+            "gate_version": int(gate_version),
+        }
+        if actor:
+            body["actor"] = str(actor)
+        if via:
+            body["via"] = str(via)
+        return self._post(f"/v1/tasks/{_quote_ref(task_id)}/answer", body)
 
     def pause_task(self, task_id: str) -> tuple[int, dict[str, Any]]:
         return self._post(f"/v1/tasks/{_quote_ref(task_id)}/pause", {})

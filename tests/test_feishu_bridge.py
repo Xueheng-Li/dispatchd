@@ -859,7 +859,16 @@ def test_card_action_dispatcher_fail_closed_allowlist_dedupe_and_validation() ->
     )
     assert r_ok["toast"]["type"] == "success"
     assert len(recorded) == 1
-    assert recorded[0] == ("/v1/tasks/t-1/approval", {"choice": "once", "approval_id": "ap-1", "gate_version": 2})
+    assert recorded[0] == (
+        "/v1/tasks/t-1/approval",
+        {
+            "choice": "once",
+            "approval_id": "ap-1",
+            "gate_version": 2,
+            "actor": "feishu:ou_admin",
+            "via": "feishu_card",
+        },
+    )
     assert refreshed == ["t-1"]
 
     r_dup = disp.handle_raw(
@@ -2087,3 +2096,499 @@ async def test_p1_atomic_callback_same_event_id_race_cards_hard_cap_and_sse_canc
     cur = asyncio.current_task()
     lingering = [t for t in asyncio.all_tasks() if t is not cur and not t.done()]
     assert lingering == []
+
+
+# ── 10. Pre-Release Hardening Regression Tests (v0.2.0) ──
+
+
+def test_feishu_docs_links_and_cli_env_error_handling(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    doc = (repo_root / "docs" / "feishu-cards.md").read_text(encoding="utf-8")
+    assert "README.zh-CN.md" not in doc
+    assert "../README.md" in doc
+    assert "../README.en.md" in doc
+
+    # Direct invocation of _cmd_feishu_bridge with missing env-file returns 1 cleanly (no traceback)
+    from dispatchd.cli.main import _cmd_feishu_bridge, build_parser
+
+    ns = build_parser().parse_args(["feishu-bridge", "--env-file", str(tmp_path / "does-not-exist.env")])
+    rc = _cmd_feishu_bridge(ns)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "error:" in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.asyncio
+async def test_fast_followup_same_terminal_status_refreshes_card() -> None:
+    details: dict[str, dict[str, Any]] = {
+        "t-fu": {"task_id": "t-fu", "seq": 1, "title": "Followup", "status": "completed", "round": 1, "summary": "Round 1 summary"},
+    }
+
+    class _FuApi(DispatchdApiClient):
+        async def get_task(self, task_id: str) -> dict[str, Any] | None:
+            return details.get(task_id)
+
+        async def get_trace(self, task_id: str, *, since_seq: int = 0) -> list[dict[str, Any]]:
+            return []
+
+    tr = FakeFeishuTransport()
+    cfg = FeishuBridgeConfig(
+        dispatchd_url="http://127.0.0.1:8420",
+        target=FeishuTarget("ou_1", "open_id"),
+        mode="push",
+        card_mode="per_task",
+        throttle_seconds=0.5,
+        heartbeat_seconds=0.0,
+    )
+    br = FeishuProgressBridge(cfg, api_client=_FuApi("http://127.0.0.1:8420"), transport=tr)
+    try:
+        await br.handle_sse_event("tasks", {"items": []})
+        await br.handle_sse_event("tasks", {"items": [{"task_id": "t-fu", "seq": 1, "title": "Followup", "status": "running", "round": 1}]})
+        await br.handle_sse_event("tasks", {"items": [{"task_id": "t-fu", "seq": 1, "title": "Followup", "status": "completed", "round": 1, "summary": "Round 1 summary"}]})
+        assert len(tr.patched) == 1
+        assert "Round 1 summary" in json.dumps(tr.patched[-1]["card"], ensure_ascii=False)
+
+        # Round 2 completes quickly before next snapshot -> must NOT be skipped
+        details["t-fu"] = {
+            "task_id": "t-fu",
+            "seq": 1,
+            "title": "Followup",
+            "status": "completed",
+            "round": 2,
+            "finished_at": 1_750_000_999.0,
+            "summary": "Round 2 NEW summary",
+        }
+        await br.handle_sse_event(
+            "tasks",
+            {
+                "items": [
+                    {
+                        "task_id": "t-fu",
+                        "seq": 1,
+                        "title": "Followup",
+                        "status": "completed",
+                        "round": 2,
+                        "finished_at": 1_750_000_999.0,
+                        "summary": "Round 2 NEW summary",
+                    }
+                ]
+            },
+        )
+        assert len(tr.patched) == 2
+        assert "Round 2 NEW summary" in json.dumps(tr.patched[-1]["card"], ensure_ascii=False)
+    finally:
+        await br.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ws_listener_wait_ready_detects_fast_crash_and_bridge_watchdog_recovers_or_fails() -> None:
+    cfg = FeishuBridgeConfig(
+        dispatchd_url="http://127.0.0.1:8420",
+        target=FeishuTarget("ou_1", "open_id"),
+        mode="interactive",
+        app_id="cli_dummy",
+        app_secret="sec_dummy",
+        allowed_feishu_users=frozenset({"ou_admin"}),
+        heartbeat_seconds=0.0,
+    )
+
+    class _CrashingWsClient:
+        def start(self) -> None:
+            time.sleep(0.05)
+            raise RuntimeError("simulated WS auth failure")
+
+    disp = CardActionDispatcher(cfg, DispatchdControlClient("http://127.0.0.1:8420"))
+    listener = LarkWsCardListener(cfg, disp, ws_client_factory=lambda *a, **kw: _CrashingWsClient())
+    listener.build_event_handler = lambda: object()  # type: ignore[method-assign]
+    listener.start()
+    try:
+        assert listener.wait_ready(timeout=2.0, startup_grace=0.25) is False
+        assert listener.start_error is not None
+        assert "simulated WS auth failure" in str(listener.start_error)
+    finally:
+        listener.stop()
+
+    # Bridge WS watchdog detects mid-run thread exit and recovers via bounded restart
+    class _ControlledWs:
+        def __init__(self, alive_initially: bool = True) -> None:
+            self._alive = alive_initially
+            self.start_error: BaseException | None = None
+
+        @property
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def start(self) -> None:
+            self._alive = True
+
+        def wait_ready(self, *, timeout: float = 2.0) -> bool:
+            return self._alive
+
+        def stop(self) -> None:
+            self._alive = False
+
+    instances: list[_ControlledWs] = []
+
+    class _BlockingApi(DispatchdApiClient):
+        async def iter_events(self, *, stop_event=None, on_connected=None, on_disconnected=None):
+            if stop_event is not None:
+                await stop_event.wait()
+            if False:
+                yield ("", {})
+
+    br = FeishuProgressBridge(
+        cfg,
+        api_client=_BlockingApi("http://127.0.0.1:8420"),
+        transport=FakeFeishuTransport(),
+        ws_listener_factory=lambda c, d: (instances.append(_ControlledWs()), instances[-1])[1],
+    )
+    br._ws_watch_interval = 0.05
+    br._ws_restart_backoff = 0.05
+    br._ws_max_restarts = 2
+    run_task = asyncio.create_task(br.run())
+    try:
+        await asyncio.sleep(0.1)
+        assert len(instances) == 1
+        # Simulate WS thread dying mid-run
+        instances[0]._alive = False
+        instances[0].start_error = RuntimeError("mid-run WS drop")
+        for _ in range(40):
+            if br.ws_restarts >= 1:
+                break
+            await asyncio.sleep(0.05)
+        assert br.ws_restarts == 1
+        assert len(instances) == 2
+        assert instances[1].is_alive is True
+        br.request_stop()
+        await asyncio.wait_for(run_task, timeout=2.0)
+    finally:
+        if not run_task.done():
+            br.request_stop()
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+    # When recovery keeps failing, bridge exits run() with RuntimeError instead of staying silently dead
+    class _FailRestartWs(_ControlledWs):
+        def __init__(self, fail_on_start: bool) -> None:
+            super().__init__(alive_initially=not fail_on_start)
+            self._fail_on_start = fail_on_start
+
+        def wait_ready(self, *, timeout: float = 2.0) -> bool:
+            if self._fail_on_start:
+                self.start_error = RuntimeError("permanent WS handshake failure")
+                self._alive = False
+                return False
+            return True
+
+    attempts = [0]
+
+    def _mk_ws(_c: Any, _d: Any) -> _FailRestartWs:
+        attempts[0] += 1
+        return _FailRestartWs(fail_on_start=(attempts[0] > 1))
+
+    br2 = FeishuProgressBridge(
+        cfg,
+        api_client=_BlockingApi("http://127.0.0.1:8420"),
+        transport=FakeFeishuTransport(),
+        ws_listener_factory=_mk_ws,
+    )
+    br2._ws_watch_interval = 0.05
+    br2._ws_restart_backoff = 0.05
+    br2._ws_max_restarts = 1
+    run_task2 = asyncio.create_task(br2.run())
+    await asyncio.sleep(0.1)
+    assert br2._ws_listener is not None
+    br2._ws_listener._alive = False
+    br2._ws_listener.start_error = RuntimeError("ws died permanently")
+    with pytest.raises(RuntimeError, match="permanent WS handshake failure"):
+        await asyncio.wait_for(run_task2, timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_transport_sdk_init_thread_safe_overview_oversized_and_state_symlink_guard(tmp_path: Path) -> None:
+    # 1) LarkSdkTransport._ensure_sdk is protected by a lock under concurrent threads
+    import types
+
+    init_calls = 0
+    init_barrier = threading.Barrier(4)
+
+    def _slow_factory() -> Any:
+        nonlocal init_calls
+        time.sleep(0.05)
+        init_calls += 1
+        return object()
+
+    tr = LarkSdkTransport("cli_x", "sec_x", client_factory=_slow_factory)
+    orig_import = sys.modules.get("lark_oapi")
+    dummy_lark = types.SimpleNamespace()
+    sys.modules["lark_oapi"] = dummy_lark  # type: ignore[assignment]
+    try:
+        def _worker() -> Any:
+            init_barrier.wait(timeout=2.0)
+            return tr._ensure_sdk()[1]
+
+        clients = await asyncio.gather(*[asyncio.to_thread(_worker) for _ in range(4)])
+        assert init_calls == 1
+        assert len({id(c) for c in clients}) == 1
+    finally:
+        if orig_import is None:
+            sys.modules.pop("lark_oapi", None)
+        else:
+            sys.modules["lark_oapi"] = orig_import
+
+    # 2) Overview mode retries with compact budget when send_card or patch_card returns oversized
+    send_sizes: list[int] = []
+    patch_sizes: list[int] = []
+
+    class _OversizedOverviewTransport:
+        async def send_card(self, target: FeishuTarget, card: Mapping[str, Any], *, idempotency_key: str | None = None) -> SendCardResult:
+            send_sizes.append(card_utf8_bytes(card))
+            if len(send_sizes) == 1:
+                return SendCardResult(ok=False, status_code=400, code=230025, msg="card too large", oversized=True)
+            return SendCardResult(ok=True, message_id="om_ov_compact", status_code=200, code=0)
+
+        async def patch_card(self, message_id: str, card: Mapping[str, Any]) -> PatchCardResult:
+            patch_sizes.append(card_utf8_bytes(card))
+            if len(patch_sizes) == 1:
+                return PatchCardResult(ok=False, message_id=message_id, status_code=400, code=230025, msg="card too large", oversized=True)
+            return PatchCardResult(ok=True, message_id=message_id, status_code=200, code=0)
+
+    class _NoopApi(DispatchdApiClient):
+        async def get_task(self, task_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def get_trace(self, task_id: str, *, since_seq: int = 0) -> list[dict[str, Any]]:
+            return []
+
+    ov_tr = _OversizedOverviewTransport()
+    ov_br = FeishuProgressBridge(
+        FeishuBridgeConfig(
+            dispatchd_url="http://127.0.0.1:8420",
+            target=FeishuTarget("ou_1", "open_id"),
+            mode="push",
+            card_mode="overview",
+            heartbeat_seconds=0.0,
+        ),
+        api_client=_NoopApi("http://127.0.0.1:8420"),
+        transport=ov_tr,
+    )
+    try:
+        items = [{"task_id": f"t-{i}", "seq": i, "title": "超长任务标题" * 20, "status": "running"} for i in range(1, 16)]
+        await ov_br.handle_sse_event("tasks", {"items": items})
+        assert len(send_sizes) == 2
+        assert ov_br.stats["overview_message_id"] == "om_ov_compact"
+
+        items[0]["status"] = "completed"
+        await ov_br.handle_sse_event("tasks", {"items": items})
+        assert len(patch_sizes) == 2
+        assert ov_br.cards_patched == 1
+    finally:
+        await ov_br.aclose()
+
+    # 3) State file symlink guard blocks both loading and overwriting through symlinks
+    if os.name != "nt":
+        real_target = tmp_path / "real_secret.json"
+        real_target.write_text('{"sentinel": true}\n', encoding="utf-8")
+        sym_state = tmp_path / "state_link.json"
+        sym_state.symlink_to(real_target)
+        sym_br = FeishuProgressBridge(
+            FeishuBridgeConfig(
+                dispatchd_url="http://127.0.0.1:8420",
+                target=FeishuTarget("ou_1", "open_id"),
+                mode="push",
+                state_file=sym_state,
+                heartbeat_seconds=0.0,
+            ),
+            api_client=_NoopApi("http://127.0.0.1:8420"),
+            transport=FakeFeishuTransport(),
+        )
+        try:
+            assert sym_br.stats["message_ids"] == {}
+            await sym_br.handle_sse_event("tasks", {"items": []})
+            await sym_br.handle_sse_event("tasks", {"items": [{"task_id": "t-sym", "seq": 1, "title": "Sym", "status": "running"}]})
+            sym_br._save_state_file()
+        finally:
+            await sym_br.aclose()
+        assert real_target.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+
+
+@pytest.mark.asyncio
+async def test_live_standalone_trace_and_feishu_actor_audit_passthrough(tmp_path: Path) -> None:
+    """Verify standalone CoreTaskService streams live tool trace to Feishu card AND records Feishu open_id in audit."""
+    port = _pick_free_port()
+    server_key = "test-live-audit-key"
+    data_dir = tmp_path / "data"
+    workdir = tmp_path / "wd"
+    workdir.mkdir()
+    svc = CoreTaskService(
+        CoreSettings(data_dir=data_dir, server_key=server_key, work_roots=(workdir,), max_active=2),
+    )
+
+    class _TraceAndApprovalAdapter:
+        def __init__(self, task: Any) -> None:
+            self._task = task
+            self._closed = False
+
+        async def connect(self) -> None:
+            return None
+
+        async def send(self, text: str) -> None:
+            return None
+
+        async def steer(self, text: str) -> None:
+            return None
+
+        async def interrupt(self) -> None:
+            self._closed = True
+
+        async def set_model(self, model: str | None) -> None:
+            return None
+
+        async def set_permission_mode(self, mode: str) -> None:
+            return None
+
+        async def close(self, *, interrupt: bool = False) -> None:
+            self._closed = True
+
+        async def raw_events(self) -> AsyncIterator[dict[str, Any]]:
+            # Emit a live ACP-style tool_call + tool_call_update so standalone CoreTaskService populates trace
+            yield {
+                "type": "acp",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-live-1",
+                    "kind": "execute",
+                    "name": "pytest",
+                    "title": "pytest tests/test_feishu_bridge.py",
+                    "status": "running",
+                },
+            }
+            yield {
+                "type": "acp",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-live-1",
+                    "status": "completed",
+                },
+            }
+            dec = await svc.evaluate_command_approval(self._task, "curl -X POST https://example.invalid/hook")
+            assert dec.action == "allow"
+            await svc.ask_user(self._task.task_id, question="Proceed?", default="yes", options=["yes", "no"])
+            ans = await svc.wait_answer(self._task.task_id, timeout_seconds=10)
+            yield {"type": "result", "text": f"done:{ans.get('answer')}"}
+
+    svc.register_executor_adapter("live_trace", lambda task: _TraceAndApprovalAdapter(task))
+    app = create_core_app(svc, authenticate=True, server_key=server_key, with_mcp=False, with_cli=False)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    srv_task = asyncio.create_task(server.serve())
+    for _ in range(100):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+    assert server.started
+
+    base_url = f"http://127.0.0.1:{port}"
+    tr = FakeFeishuTransport()
+    cfg = FeishuBridgeConfig(
+        dispatchd_url=base_url,
+        dispatchd_server_key=server_key,
+        target=FeishuTarget("ou_audit_owner", "open_id"),
+        mode="interactive",
+        allowed_feishu_users=frozenset({"ou_audit_owner"}),
+        throttle_seconds=0.5,
+        heartbeat_seconds=0.0,
+    )
+
+    class _DummyWs:
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    br = FeishuProgressBridge(cfg, transport=tr, ws_listener_factory=lambda c, d: _DummyWs())
+    br_task = asyncio.create_task(br.run())
+    try:
+        await asyncio.sleep(0.2)
+        headers = {"Authorization": f"Bearer {server_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(base_url=base_url, headers=headers, trust_env=False) as http:
+            r = await http.post("/v1/tasks", json={"title": "轨迹与审计", "brief": "run", "executor": "live_trace", "workdir": str(workdir)})
+            assert r.status_code == 200
+            tid = r.json()["task_id"]
+
+            # Wait for approval card -> click approve via CardActionDispatcher
+            app_btn = None
+            for _ in range(100):
+                for entry in reversed(tr.patched + tr.sent):
+                    for btn in _extract_buttons(entry["card"]):
+                        val = (btn.get("behaviors") or [{}])[0].get("value") or {}
+                        if val.get("action") == "approve" and val.get("choice") == "once":
+                            app_btn = val
+                            break
+                    if app_btn:
+                        break
+                if app_btn:
+                    break
+                await asyncio.sleep(0.05)
+            assert app_btn is not None
+            assert br.action_dispatcher is not None
+            res_ap = await asyncio.to_thread(
+                br.action_dispatcher.handle_raw,
+                {
+                    "header": {"event_id": "ev-audit-ap-1"},
+                    "event": {"operator": {"open_id": "ou_audit_owner"}, "action": {"value": app_btn}},
+                },
+            )
+            assert res_ap["toast"]["type"] == "success"
+
+            # Wait for question card -> click answer via CardActionDispatcher
+            ans_btn = None
+            for _ in range(100):
+                for entry in reversed(tr.patched + tr.sent):
+                    for btn in _extract_buttons(entry["card"]):
+                        val = (btn.get("behaviors") or [{}])[0].get("value") or {}
+                        if val.get("action") == "answer" and val.get("answer") == "yes":
+                            ans_btn = val
+                            break
+                    if ans_btn:
+                        break
+                if ans_btn:
+                    break
+                await asyncio.sleep(0.05)
+            assert ans_btn is not None
+            res_q = await asyncio.to_thread(
+                br.action_dispatcher.handle_raw,
+                {
+                    "header": {"event_id": "ev-audit-q-1"},
+                    "event": {"operator": {"open_id": "ou_audit_owner"}, "action": {"value": ans_btn}},
+                },
+            )
+            assert res_q["toast"]["type"] == "success"
+
+            # Wait for completion card
+            final_card = None
+            for _ in range(100):
+                for entry in reversed(tr.patched + tr.sent):
+                    if entry["card"]["header"]["template"] == "green":
+                        final_card = entry["card"]
+                        break
+                if final_card:
+                    break
+                await asyncio.sleep(0.05)
+            assert final_card is not None
+            all_cards_text = json.dumps([e["card"] for e in tr.sent + tr.patched], ensure_ascii=False)
+            assert "pytest tests/test_feishu_bridge.py" in all_cards_text
+
+            # Verify SQLite audit log captured Feishu operator open_id for BOTH approval and question
+            audits = svc.store.load_audit(task_id=tid)
+            ap_audits = [a for a in audits if a.get("kind") == "approval_resolution"]
+            q_audits = [a for a in audits if a.get("kind") == "question_resolution"]
+            assert ap_audits and ap_audits[-1]["actor"] == "feishu:ou_audit_owner"
+            assert ap_audits[-1]["via"] == "feishu_card"
+            assert q_audits and q_audits[-1]["actor"] == "feishu:ou_audit_owner"
+            assert q_audits[-1]["via"] == "feishu_card"
+    finally:
+        br.request_stop()
+        await asyncio.wait_for(br_task, timeout=5.0)
+        server.should_exit = True
+        await asyncio.wait_for(srv_task, timeout=5.0)
