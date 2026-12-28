@@ -27,6 +27,8 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+thread_has_model = None
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -40,8 +42,10 @@ for line in sys.stdin:
     elif meth == "account/read":
         send({"id": rid, "result": {"account": {"type": "chatgpt", "planType": "pro"}}})
     elif meth == "thread/start":
-        send({"id": rid, "result": {"thread": {"id": "thr-001"}}})
+        thread_has_model = "model" in params
+        send({"id": rid, "result": {"thread": {"id": "thr-001", "model": "server-default-model"}}})
     elif meth == "turn/start":
+        turn_meta = f"tm={thread_has_model}/m={'model' in params}/e={'effort' in params}"
         send({"id": rid, "result": {"turn": {"id": "turn-1"}}})
         send({"method": "turn/started", "params": {"threadId": "thr-001", "turn": {"id": "turn-1"}}})
         send({
@@ -61,7 +65,7 @@ for line in sys.stdin:
             "params": {
                 "threadId": "thr-001",
                 "turnId": "turn-1",
-                "item": {"id": "msg-1", "type": "agentMessage", "text": f"codex:{dec1}/{dec2}"},
+                "item": {"id": "msg-1", "type": "agentMessage", "text": f"codex:{dec1}/{dec2}:{turn_meta}"},
             },
         })
         send({
@@ -71,11 +75,41 @@ for line in sys.stdin:
 """
 
 
-def test_claude_adapter_config_and_0600_mcp_file(tmp_path: Path) -> None:
-    cfg = ClaudeCodeConfig(binary="/usr/bin/true", default_model="claude-sonnet-4")
+def test_claude_adapter_config_and_0600_mcp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_bin = tmp_path / ("claude.exe" if os.name == "nt" else "claude")
+    fake_bin.write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("DISPATCHD_CLAUDE_BIN", raising=False)
+    default_cfg = ClaudeCodeConfig()
+    assert default_cfg.resolved_binary() is None
+
+    monkeypatch.setenv("DISPATCHD_CLAUDE_BIN", str(fake_bin))
+    assert default_cfg.resolved_binary() == str(fake_bin)
+    # Whitespace-only binary must fall through to DISPATCHD_CLAUDE_BIN
+    assert ClaudeCodeConfig(binary="   ").resolved_binary() == str(fake_bin)
+    monkeypatch.delenv("DISPATCHD_CLAUDE_BIN", raising=False)
+
+    cfg = ClaudeCodeConfig(binary=str(fake_bin), default_model="claude-sonnet-4")
     adapter = ClaudeCodeAdapter(cwd=str(tmp_path), config=cfg, approval_policy=DefaultApprovalPolicy())
     assert isinstance(adapter, ExecutorAdapter)
-    assert cfg.resolved_binary() == "/usr/bin/true"
+    assert cfg.resolved_binary() == str(fake_bin)
+
+    # Verify build_options omits cli_path when unset and passes it when explicitly configured
+    import types
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeOptions:
+        def __init__(self, **kw: Any) -> None:
+            captured.append(kw)
+
+    fake_sdk = types.SimpleNamespace(ClaudeAgentOptions=_FakeOptions, HookMatcher=object)
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake_sdk)
+
+    ClaudeCodeAdapter(cwd=str(tmp_path), approval_policy=DefaultApprovalPolicy()).build_options()
+    assert "cli_path" not in captured[-1]
+    adapter.build_options()
+    assert captured[-1]["cli_path"] == str(fake_bin)
 
     mcp_path = tmp_path / "mcp" / "exec.json"
     written = write_mcp_config(mcp_path, "dispatchd_exec", "http://127.0.0.1:8420/mcp/executor/", "tok-123")
@@ -92,6 +126,26 @@ def test_codex_helpers() -> None:
     assert strip_shell("pytest -q") == "pytest -q"
     assert turn_policy("plan")[2] == "read-only"
     assert turn_policy("auto")[2] == "danger-full-access"
+
+    default_adapter = CodexAppServerAdapter(cwd=".")
+    assert default_adapter.model is None
+    assert default_adapter.effort is None
+    assert "model" not in default_adapter._thread_params()
+    assert "model" not in default_adapter._turn_params("hi")
+    assert "effort" not in default_adapter._turn_params("hi")
+
+    explicit_adapter = CodexAppServerAdapter(cwd=".", model="  custom-model  ", effort="ultra")
+    assert explicit_adapter._thread_params()["model"] == "custom-model"
+    assert explicit_adapter._turn_params("hi")["model"] == "custom-model"
+    assert explicit_adapter._turn_params("hi")["effort"] == "max"
+
+    # Invalid effort must fall back to config.default_effort rather than clobbering it
+    fallback_adapter = CodexAppServerAdapter(
+        cwd=".",
+        effort="unknown-tier",
+        config=CodexConfig(default_effort="medium"),
+    )
+    assert fallback_adapter.effort == "medium"
 
 
 @pytest.mark.asyncio
@@ -119,6 +173,8 @@ async def test_codex_app_server_adapter_e2e(tmp_path: Path) -> None:
     init_ev = await adapter.connect()
     try:
         assert init_ev["session_id"] == "thr-001"
+        assert init_ev["model"] == "server-default-model"
+        assert adapter.model is None
         await adapter.send("run checks")
         res = None
         async for ev in adapter.raw_events():
@@ -126,7 +182,11 @@ async def test_codex_app_server_adapter_e2e(tmp_path: Path) -> None:
                 res = ev
                 break
         assert res is not None and res["subtype"] == "success"
-        assert res["result"] == "codex:accept/decline"
+        assert res["result"] == "codex:accept/decline:tm=False/m=False/e=False"
+        await adapter.set_model("   ")
+        assert adapter.model is None
+        await adapter.set_model("  next-model  ")
+        assert adapter.model == "next-model"
     finally:
         await adapter.close()
 

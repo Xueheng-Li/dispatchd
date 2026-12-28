@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -100,3 +101,130 @@ def test_scanner_check_git_catches_deleted_secret_in_commit_diff(tmp_path: Path)
     rep_git = scanner.scan_repo(repo, check_git=True)
     assert rep_git["ok"] is False
     assert any(item["category"] == "6_private_lan_and_overlay_ips" for item in rep_git["findings"])
+
+
+def test_scanner_respects_gitignore_and_catches_force_staged_leaks(tmp_path: Path) -> None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable not available on PATH")
+    scanner = _load_scanner()
+    repo = tmp_path / "git_ignore_repo"
+    repo.mkdir()
+    subprocess.run([git_bin, "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    (repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (repo / "clean.py").write_text("print('ok')\n", encoding="utf-8")
+
+    # Ignored .venv/ with synthetic private path must not cause false positives
+    venv_script = repo / ".venv" / "bin" / "tool"
+    venv_script.parent.mkdir(parents=True)
+    venv_script.write_text("#!/home/" + "alice" + "/project/.venv/bin/python\n", encoding="utf-8")
+
+    rep_clean = scanner.scan_repo(repo, check_git=False)
+    assert rep_clean["ok"] is True, f"Ignored .venv should be skipped: {rep_clean['findings']}"
+
+    # Unignored leak must still be caught
+    unignored = repo / "leak_untracked.txt"
+    unignored.write_text("ip=" + "192.168." + "10.20\n", encoding="utf-8")
+    rep_unignored = scanner.scan_repo(repo, check_git=False)
+    assert rep_unignored["ok"] is False
+    assert any(f["source"] == "leak_untracked.txt" for f in rep_unignored["findings"])
+    unignored.unlink()
+
+    # Force-staged ignored file (`git add -f`) must still be caught via --cached
+    subprocess.run([git_bin, "-C", str(repo), "add", "-f", ".venv/bin/tool"], check=True, capture_output=True)
+    rep_staged = scanner.scan_repo(repo, check_git=False)
+    assert rep_staged["ok"] is False
+    assert any(f["category"] == "4_personal_directories" for f in rep_staged["findings"])
+
+
+def test_scanner_non_git_fallback_uses_relative_skip_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scanner = _load_scanner()
+    # Ancestor directory named "build" must NOT cause the entire workspace to be skipped
+    workspace = tmp_path / "build" / "sample_repo"
+    workspace.mkdir(parents=True)
+    (workspace / "src.txt").write_text("email = bob@" + "gmail.com\n", encoding="utf-8")
+    # Worktree-style .git pointer file must be skipped in fallback walk
+    (workspace / ".git").write_text("gitdir: /home/" + "alice" + "/repo/.git/worktrees/wt1\n", encoding="utf-8")
+    venv_file = workspace / ".venv" / "METADATA"
+    venv_file.parent.mkdir(parents=True)
+    venv_file.write_text("email = pkg@" + "outlook.com\n", encoding="utf-8")
+
+    # Force fallback even though a .git file exists
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    report = scanner.scan_repo(workspace, check_git=False)
+    assert report["files_scanned"] == 1
+    assert report["ok"] is False
+    assert [f["source"] for f in report["findings"]] == ["src.txt"]
+
+
+def test_scanner_check_git_allows_contributor_header_emails_and_catches_leaks(tmp_path: Path) -> None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        pytest.skip("git executable not available on PATH")
+    scanner = _load_scanner()
+    repo = tmp_path / "contrib_repo"
+    repo.mkdir()
+    subprocess.run([git_bin, "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "-C", str(repo), "config", "user.name", "External Contributor"],
+        check=True,
+        capture_output=True,
+    )
+    # Construct synthetic emails dynamically so this test file itself stays clean.
+    subprocess.run(
+        [git_bin, "-C", str(repo), "config", "user.email", "contributor@" + "gmail.com"],
+        check=True,
+        capture_output=True,
+    )
+    env = os.environ.copy()
+    env["GIT_COMMITTER_NAME"] = "Institutional Maintainer"
+    env["GIT_COMMITTER_EMAIL"] = "maintainer@sample" + ".edu.cn"
+
+    app = repo / "app.py"
+    app.write_text("print('hello')\n", encoding="utf-8")
+    subprocess.run([git_bin, "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "-C", str(repo), "commit", "-m", "feat: clean contributor commit"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+
+    rep_clean = scanner.scan_repo(repo, check_git=True)
+    assert rep_clean["ok"] is True, f"Author/committer header emails should pass: {rep_clean['findings']}"
+    assert rep_clean["finding_count"] == 0
+
+    # Leaks inside commit messages must still be caught.
+    app.write_text("print('updated')\n", encoding="utf-8")
+    subprocess.run([git_bin, "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "-C", str(repo), "commit", "-m", "docs: contact leak@" + "gmail.com"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    rep_msg = scanner.scan_repo(repo, check_git=True)
+    assert rep_msg["ok"] is False
+    assert any(item["category"] == "5_usernames_emails_labels" for item in rep_msg["findings"])
+
+    # Leaks in patch diffs (even when later removed) must also still be caught.
+    secret_file = repo / "temp.txt"
+    secret_file.write_text("dir=" + "/Users/" + "alice" + "/workspace\n", encoding="utf-8")
+    subprocess.run([git_bin, "-C", str(repo), "add", "temp.txt"], check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "-C", str(repo), "commit", "-m", "chore: add temp"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    secret_file.unlink()
+    subprocess.run([git_bin, "-C", str(repo), "rm", "temp.txt"], check=True, capture_output=True)
+    subprocess.run(
+        [git_bin, "-C", str(repo), "commit", "-m", "chore: remove temp"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    rep_diff = scanner.scan_repo(repo, check_git=True)
+    assert rep_diff["ok"] is False
+    assert any(item["category"] == "4_personal_directories" for item in rep_diff["findings"])

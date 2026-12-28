@@ -53,11 +53,11 @@ class ClaudeCodeConfig:
     setting_sources: tuple[str, ...] = ("project",)
     extra_env: dict[str, str] = field(default_factory=dict)
 
-    def resolved_binary(self) -> str:
-        raw = self.binary or os.environ.get("DISPATCHD_CLAUDE_BIN", "").strip()
+    def resolved_binary(self) -> str | None:
+        raw = (self.binary or "").strip() or os.environ.get("DISPATCHD_CLAUDE_BIN", "").strip()
         if raw:
             return resolve_executable(raw)
-        return resolve_executable("claude")
+        return None
 
 
 def write_mcp_config(path: Path, server_name: str, url: str, key: str = "") -> str:
@@ -99,7 +99,8 @@ class ClaudeCodeAdapter:
         self.cwd = str(Path(cwd).expanduser())
         self.session_id = session_id or ""
         self._want_resume = bool(resume and session_id)
-        self.model = model or self.config.default_model
+        cfg_model = (self.config.default_model or "").strip() or None
+        self.model = (model or "").strip() or cfg_model
         self.effort = EFFORT_MAP.get(str(effort or "").strip().lower())
         self.system_append = system_append
         self.mcp_config = mcp_config
@@ -207,7 +208,6 @@ class ClaudeCodeAdapter:
             env["DISPATCHD_CLI_TASK_ID"] = self.cli_task_id
 
         kwargs: dict[str, Any] = {
-            "cli_path": self.config.resolved_binary(),
             "cwd": self.cwd,
             "model": self.model or None,
             "effort": self.effort,
@@ -223,6 +223,9 @@ class ClaudeCodeAdapter:
             "max_buffer_size": MAX_BUFFER_SIZE,
             "stderr": self._stderr,
         }
+        cli_path = self.config.resolved_binary()
+        if cli_path is not None:
+            kwargs["cli_path"] = cli_path
         if hooks is not None:
             kwargs["hooks"] = hooks
         if self.system_append:
@@ -254,9 +257,10 @@ class ClaudeCodeAdapter:
         await self.send(text)
 
     async def set_model(self, model: str | None) -> None:
-        if model and self.client is not None:
-            await self.client.set_model(model)
-            self.model = model
+        cleaned = (model or "").strip()
+        if cleaned and self.client is not None:
+            await self.client.set_model(cleaned)
+            self.model = cleaned
 
     async def set_permission_mode(self, mode: str) -> None:
         self.permission_mode = str(mode or "default")

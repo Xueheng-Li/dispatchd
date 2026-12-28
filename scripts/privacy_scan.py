@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Eight-category privacy and private-environment leak scanner for dispatchd.
 
-Scans working/tracked text files and git history (both commit metadata and
-full patch diffs) across eight structural and operator-configurable categories
-without embedding any real personal strings or private host identifiers in the
-public repository:
+Scans working/tracked text files and git history (commit messages and full
+patch diffs, excluding Git author/committer header emails so external PR
+contributors and GitHub merge commits are not blocked) across eight structural
+and operator-configurable categories without embedding any real personal strings
+or private host identifiers in the public repository:
 
 1. Personal and family names/honorifics (via operator-private --rules-file)
 2. Institutional email domains and private domains
@@ -34,13 +35,19 @@ from pathlib import Path
 
 SKIP_DIRS: frozenset[str] = frozenset({
     ".git",
+    ".venv",
+    "venv",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
+    ".ruff_cache",
+    ".eggs",
+    "htmlcov",
     "dist",
     "build",
+    "tmp",
 })
-SKIP_FILES: frozenset[str] = frozenset()
+SKIP_FILES: frozenset[str] = frozenset({".git"})
 
 CATEGORIES: tuple[str, ...] = (
     "1_personal_and_family_names",
@@ -146,6 +153,58 @@ def _scan_text(
     return findings
 
 
+def _iter_repo_files(root: Path) -> list[Path]:
+    """Enumerate files to scan, aligning with ``.gitignore`` inside Git repos.
+
+    When *root* is a Git checkout (``.git`` exists) and ``git`` is available,
+    uses ``git ls-files -z --cached --others --exclude-standard`` so ignored
+    local artifacts (such as ``.venv/``) do not cause false positives while
+    unignored files and force-staged (``git add -f``) files are still scanned.
+    Falls back to a pruned ``os.walk`` filtered by ``SKIP_DIRS`` for non-Git
+    directories or when ``git`` is unavailable.
+    """
+    if (root / ".git").exists():
+        git_bin = shutil.which("git")
+        if git_bin:
+            try:
+                proc = subprocess.run(
+                    [git_bin, "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError:
+                proc = None
+            if proc is not None and proc.returncode == 0:
+                rel_paths = sorted({
+                    chunk.decode("utf-8", errors="surrogateescape")
+                    for chunk in proc.stdout.split(b"\x00")
+                    if chunk
+                })
+                out: list[Path] = []
+                for rel in rel_paths:
+                    p = root / rel
+                    if p.name in SKIP_FILES or p.is_symlink() or not p.is_file():
+                        continue
+                    out.append(p)
+                return out
+
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS and not d.endswith(".egg-info")
+        )
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname in SKIP_FILES:
+                continue
+            p = base / fname
+            if p.is_symlink() or not p.is_file():
+                continue
+            files.append(p)
+    return files
+
+
 def scan_repo(
     repo_root: Path,
     *,
@@ -157,11 +216,7 @@ def scan_repo(
     findings: list[dict[str, object]] = []
     files_scanned = 0
 
-    for path in sorted(root.rglob("*")):
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
-        if not path.is_file() or path.name in SKIP_FILES:
-            continue
+    for path in _iter_repo_files(root):
         try:
             raw = path.read_bytes()
         except OSError:
@@ -169,14 +224,15 @@ def scan_repo(
         if b"\x00" in raw[:4096]:
             continue
         text = raw.decode("utf-8", errors="ignore")
-        rel = str(path.relative_to(root))
+        rel = path.relative_to(root).as_posix().encode("utf-8", errors="replace").decode("utf-8")
         files_scanned += 1
         findings.extend(_scan_text(text, rel, extra))
 
     git_commits_scanned = 0
     if check_git and (root / ".git").exists():
-        # Scan both commit metadata and full patch diffs; use ASCII record-separator framing
-        # constructed dynamically so the delimiter never appears in this file's own source.
+        # Scan commit messages and full patch diffs (excluding Git author/committer header
+        # emails); use ASCII record-separator framing constructed dynamically so the
+        # delimiter never appears in this file's own source.
         sep = chr(30) + "DISPATCHD_GIT_REC" + chr(31)
         git_bin = shutil.which("git") or "git"
         proc = subprocess.run(
@@ -188,7 +244,7 @@ def scan_repo(
                 "--all",
                 "-p",
                 "--no-color",
-                f"--format={sep}%n%H%n%an%n%ae%n%cn%n%ce%n%B",
+                f"--format={sep}%n%H%n%B",
             ],
             capture_output=True,
             text=True,
@@ -222,7 +278,7 @@ def scan_repo(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Scan dispatchd repo for eight privacy leak categories.")
     parser.add_argument("--repo", default=".", help="Repository root path")
-    parser.add_argument("--check-git", action="store_true", help="Also scan git commit history metadata and patches")
+    parser.add_argument("--check-git", action="store_true", help="Also scan git commit messages and full patch diffs")
     parser.add_argument("--rules-file", default=None, help="Optional JSON file with extra private literal rules")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
     ns = parser.parse_args(argv)
