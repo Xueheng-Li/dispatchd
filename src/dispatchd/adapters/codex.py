@@ -28,8 +28,8 @@ from .acp import _kill_pid
 
 logger = logging.getLogger("dispatchd.adapters.codex")
 
-DEFAULT_MODEL = "gpt-5.4"
-DEFAULT_EFFORT = "high"
+DEFAULT_MODEL: str | None = None
+DEFAULT_EFFORT: str | None = None
 EFFORT_MAP: dict[str, str] = {
     "none": "low",
     "minimal": "low",
@@ -38,6 +38,8 @@ EFFORT_MAP: dict[str, str] = {
     "high": "high",
     "xhigh": "xhigh",
     "max": "max",
+    "ultra": "max",
+    "persistent": "max",
 }
 KEY_ENV = "DISPATCHD_EXEC_MCP_TOKEN"
 
@@ -47,8 +49,8 @@ class CodexConfig:
     """Configuration for launching ``codex app-server``."""
 
     binary: str | None = None
-    default_model: str = DEFAULT_MODEL
-    default_effort: str = DEFAULT_EFFORT
+    default_model: str | None = DEFAULT_MODEL
+    default_effort: str | None = DEFAULT_EFFORT
     permission_mode: str = "auto"
     context_window: int | None = None
     require_chatgpt_account: bool = False
@@ -56,7 +58,7 @@ class CodexConfig:
     extra_env: dict[str, str] = field(default_factory=dict)
 
     def resolved_binary(self) -> str:
-        raw = self.binary or os.environ.get("DISPATCHD_CODEX_BIN", "").strip()
+        raw = (self.binary or "").strip() or os.environ.get("DISPATCHD_CODEX_BIN", "").strip()
         if raw:
             return resolve_executable(raw)
         return resolve_executable("codex")
@@ -107,8 +109,14 @@ class CodexAppServerAdapter:
         self.cwd = str(Path(cwd).expanduser())
         self.session_id = session_id or ""
         self._want_resume = bool(resume and session_id)
-        self.model = model or self.config.default_model
-        self.effort = EFFORT_MAP.get(str(effort or "").strip().lower(), self.config.default_effort)
+        cfg_model = (self.config.default_model or "").strip() or None
+        self.model: str | None = (model or "").strip() or cfg_model
+        raw_effort = str(effort or "").strip().lower()
+        cfg_effort = EFFORT_MAP.get(str(self.config.default_effort or "").strip().lower())
+        mapped_effort = EFFORT_MAP.get(raw_effort) if raw_effort else None
+        if raw_effort and mapped_effort is None:
+            logger.warning("Ignoring unknown Codex reasoning effort %r; falling back to default %r", effort, cfg_effort)
+        self.effort: str | None = mapped_effort if mapped_effort is not None else cfg_effort
         self.system_append = system_append
         self.mcp_url = mcp_url
         self._mcp_token = mcp_token
@@ -307,14 +315,16 @@ class CodexAppServerAdapter:
 
     def _thread_params(self) -> dict[str, Any]:
         ap, _, sandbox = turn_policy(self.permission_mode)
-        return {
+        params: dict[str, Any] = {
             "cwd": self.cwd,
-            "model": self.model,
             "approvalPolicy": ap,
             "approvalsReviewer": "user",
             "sandbox": sandbox,
             "developerInstructions": self.system_append or None,
         }
+        if self.model:
+            params["model"] = self.model
+        return params
 
     async def connect(self) -> dict[str, Any]:
         self._stdout_error = None
@@ -353,22 +363,35 @@ class CodexAppServerAdapter:
                 raise RuntimeError(f"Codex ChatGPT account required, got {self.account.get('type')!r}")
 
             if self._want_resume and self.session_id:
-                await self.call("thread/resume", {"threadId": self.session_id, **self._thread_params()}, timeout=120.0)
+                res = await self.call(
+                    "thread/resume",
+                    {"threadId": self.session_id, **self._thread_params()},
+                    timeout=120.0,
+                )
                 self.resumed = True
             else:
                 res = await self.call("thread/start", self._thread_params(), timeout=120.0)
-                tid = str(((res.get("thread") or {}).get("id")) or "")
+                thread_val = res.get("thread") if isinstance(res, dict) else None
+                tid = str(thread_val.get("id") or "") if isinstance(thread_val, dict) else ""
                 if not tid:
                     raise RuntimeError("codex thread/start returned no thread id")
                 self.session_id = tid
         except BaseException:
             await self.close(interrupt=False)
             raise
+        res_map = res if isinstance(res, dict) else {}
+        thread_obj = res_map.get("thread") if isinstance(res_map.get("thread"), dict) else {}
+        res_model = res_map.get("model")
+        thr_model = thread_obj.get("model")
+        server_model = (
+            (res_model.strip() or None if isinstance(res_model, str) else None)
+            or (thr_model.strip() or None if isinstance(thr_model, str) else None)
+        )
         init_ev = {
             "type": "system",
             "subtype": "init",
             "runner": "codex",
-            "model": self.model,
+            "model": self.model or server_model,
             "session_id": self.session_id,
             "account": self.account,
         }
@@ -377,15 +400,18 @@ class CodexAppServerAdapter:
 
     def _turn_params(self, text: str) -> dict[str, Any]:
         ap, sp, _ = turn_policy(self.permission_mode)
-        return {
+        params: dict[str, Any] = {
             "threadId": self.session_id,
             "input": [{"type": "text", "text": text, "text_elements": []}],
-            "model": self.model,
-            "effort": self.effort,
             "approvalPolicy": ap,
             "approvalsReviewer": "user",
             "sandboxPolicy": sp,
         }
+        if self.model:
+            params["model"] = self.model
+        if self.effort:
+            params["effort"] = self.effort
+        return params
 
     async def send(self, text: str) -> None:
         if self.proc is None:
@@ -410,8 +436,9 @@ class CodexAppServerAdapter:
         await self.send(text)
 
     async def set_model(self, model: str | None) -> None:
-        if model:
-            self.model = model
+        cleaned = (model or "").strip()
+        if cleaned:
+            self.model = cleaned
 
     async def set_permission_mode(self, mode: str) -> None:
         self.permission_mode = str(mode or "default")

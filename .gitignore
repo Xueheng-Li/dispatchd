@@ -3,6 +3,8 @@ __pycache__/
 *$py.class
 *.egg-info/
 .eggs/
+.venv/
+venv/
 build/
 dist/
 .pytest_cache/
