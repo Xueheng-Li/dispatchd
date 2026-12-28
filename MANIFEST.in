@@ -1,6 +1,6 @@
 include LICENSE
 include README.md
-include README.zh-CN.md
+include README.en.md
 include SCOPE.md
 include CHANGELOG.md
 include pyproject.toml
