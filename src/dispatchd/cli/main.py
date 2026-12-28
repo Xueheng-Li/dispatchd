@@ -839,6 +839,59 @@ def _api_call(ns: argparse.Namespace, method: str, path: str, body: dict[str, An
         return 1
 
 
+def _cmd_feishu_bridge(ns: argparse.Namespace) -> int:
+    import logging
+
+    env_file = getattr(ns, "env_file", None) or os.environ.get("DISPATCHD_ENV_FILE") or None
+    if env_file:
+        load_env_file(env_file)
+
+    level_name = str(getattr(ns, "log_level", "info") or "info").upper()
+    level_val = getattr(logging, level_name, logging.INFO)
+    # Keep root and HTTP/WebSocket dependency loggers at WARNING so --log-level debug
+    # never prints ephemeral WebSocket handshake URLs, query tickets, or auth headers.
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logging.getLogger("dispatchd").setLevel(level_val)
+    for noisy in ("websockets", "websockets.client", "websockets.protocol", "httpx", "httpcore", "urllib3", "lark_oapi"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    from ..feishu import load_feishu_bridge_config, run_feishu_bridge
+    from ..feishu.transport import import_lark_oapi
+
+    try:
+        cfg = load_feishu_bridge_config(
+            dispatchd_url=ns.url,
+            dispatchd_server_key=ns.server_key,
+            app_id=ns.app_id,
+            app_secret=ns.app_secret,
+            chat_id=ns.chat_id,
+            open_id=ns.open_id,
+            mode=ns.mode,
+            card_mode=ns.card_mode,
+            allowed_users=ns.allowed_users,
+            allowed_tenants=ns.allowed_tenants,
+            throttle_seconds=ns.throttle,
+            heartbeat_seconds=ns.heartbeat,
+            state_file=ns.state_file,
+            brand_name=ns.brand_name,
+            feishu_domain=ns.domain,
+            attach_existing_active=(False if ns.no_attach_existing else None),
+        )
+        cfg.validate(require_credentials=True, require_target=True)
+        import_lark_oapi()
+    except (ImportError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return asyncio.run(run_feishu_bridge(cfg))
+    except KeyboardInterrupt:
+        return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dispatchd", description="Headless multi-agent task control plane.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -915,6 +968,63 @@ def build_parser() -> argparse.ArgumentParser:
     pan.add_argument("--question-id", default=None)
     pan.add_argument("--version", type=int, default=None)
 
+    pf = sub.add_parser(
+        "feishu-bridge",
+        help="Run the optional Feishu live progress card bridge (requires dispatchd[feishu])",
+    )
+    pf.add_argument("--env-file", default=None, help="Optional 0600 KEY=VALUE env file (or DISPATCHD_ENV_FILE)")
+    pf.add_argument(
+        "--mode",
+        choices=("push", "interactive"),
+        default=None,
+        help="push (default, REST-only, safe to share Hermes App ID) or interactive (WebSocket card callbacks)",
+    )
+    pf.add_argument(
+        "--card-mode",
+        choices=("per_task", "overview"),
+        default=None,
+        help="per_task (default, one live card per task) or overview (single summary board card)",
+    )
+    pf.add_argument("--app-id", default=None, help="Feishu App ID (or FEISHU_APP_ID)")
+    pf.add_argument("--app-secret", default=None, help="Feishu App Secret (or FEISHU_APP_SECRET)")
+    pf.add_argument("--chat-id", default=None, help="Target Feishu group chat_id (or FEISHU_CHAT_ID)")
+    pf.add_argument("--open-id", default=None, help="Target Feishu DM open_id (or FEISHU_OPEN_ID)")
+    pf.add_argument(
+        "--allowed-users",
+        default=None,
+        help="Comma-separated Feishu operator IDs allowed in interactive mode (or ALLOWED_FEISHU_USERS)",
+    )
+    pf.add_argument(
+        "--allowed-tenants",
+        default=None,
+        help="Optional comma-separated Feishu tenant keys (or ALLOWED_FEISHU_TENANTS)",
+    )
+    pf.add_argument(
+        "--throttle",
+        type=float,
+        default=None,
+        help="Minimum seconds between normal in-place card refreshes (default 1.8)",
+    )
+    pf.add_argument(
+        "--heartbeat",
+        type=float,
+        default=None,
+        help="Elapsed-time heartbeat interval in seconds for running tasks (0 disables, default 15)",
+    )
+    pf.add_argument(
+        "--state-file",
+        default=None,
+        help="Optional private JSON file preserving active task_id -> message_id mappings across restarts",
+    )
+    pf.add_argument("--brand-name", default=None, help="Optional display brand name in card footer")
+    pf.add_argument("--domain", default=None, help="Feishu API domain: feishu (default), lark, or custom URL")
+    pf.add_argument(
+        "--no-attach-existing",
+        action="store_true",
+        help="Skip creating cards for tasks already active before bridge startup",
+    )
+    pf.add_argument("--log-level", default="info", choices=("debug", "info", "warning", "error"))
+
     return p
 
 
@@ -967,6 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"/v1/tasks/{_quote_ref(ns.ref)}/answer",
                 {"answer": ns.answer, "question_id": ns.question_id, "gate_version": ns.version},
             )
+        if ns.cmd == "feishu-bridge":
+            return _cmd_feishu_bridge(ns)
         return 2
     except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
