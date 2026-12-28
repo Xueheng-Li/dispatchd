@@ -27,6 +27,8 @@ Instead of building another desktop IDE, terminal multiplexer, or web Kanban
 board, `dispatchd` focuses exclusively on **headless orchestration
 reliability**:
 
+![dispatchd Core Features Overview](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/docs/visuals/02-features.png)
+
 - 🔄 **Persistent 12-state scheduler**: Single-file SQLite WAL ledger with
   dual-pool concurrency (`interactive` and `background`), prerequisite DAG
   handoffs, mid-run steering, cooperative cancellation, and optimistic-locked
@@ -132,6 +134,8 @@ extensions through five `@runtime_checkable` Python `Protocol` interfaces in
 `dispatchd.protocols`. See [docs/architecture.md](docs/architecture.md) for the
 complete architecture specification and state machine diagram.
 
+![dispatchd System Architecture](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/docs/visuals/01-architecture.png)
+
 | Protocol | Built-In Standalone Default | Downstream Host Extension Point |
 |:--|:--|:--|
 | `ExecutorAdapter` | `AcpRunner`, `ClaudeCodeAdapter`, `CodexAppServerAdapter`, `HttpAgentAdapter` | Custom agent runners or subscription guardrails |
@@ -140,7 +144,9 @@ complete architecture specification and state machine diagram.
 | `CredentialProvider` | `NullCredentialProvider` (disabled by default) | Encrypted blind credential vault (planned v0.2 `dispatchd[vault]`) |
 | `StateStore` | `CoreSqliteStateStore` (SQLite WAL), `CoreJsonStateStore` | Host projection hooks and extended preference codecs |
 
-### 🌐 Compact Dual-Sided Protocol Surface
+### 🌐 Core Design Highlights & Compact Dual-Sided Protocol Surface
+
+![dispatchd Core Design Highlights](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/docs/visuals/03-highlights.png)
 
 - **Upstream Supervisor MCP (`/mcp/supervisor/`)**: 9 core primitives
   (`dispatch_task`, `list_tasks`, `task_status`, `steer_task`, `pause_task`,
@@ -198,7 +204,9 @@ when `ACP_PROXY_URL` or `proxy_url` is set, it injects proxy variables while
 preserving loopback `NO_PROXY`; otherwise it inherits the operator's normal
 shell environment unchanged.
 
-## 🧭 Project Scope & Contribution Boundaries
+## 🧭 Positioning Comparison & Project Scope
+
+![dispatchd vs Related Multi-Agent & Queue Projects](https://raw.githubusercontent.com/Xueheng-Li/dispatchd/main/docs/visuals/04-comparison.png)
 
 `dispatchd` is intentionally headless. Desktop GUIs, TUI dashboards, terminal
 multiplexers, web Kanban boards, Git worktree/PR bots, and personal assistant
