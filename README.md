@@ -28,7 +28,7 @@
 - 🔌 **标准 ACP 优先的多执行者适配**：提供零配置的 `AcpRunner` 适配标准 Agent Client Protocol（stdio JSON-RPC 2.0），内置 Gemini CLI（`gemini --acp`）、OpenCode（`opencode acp`）、CodeBuddy（`codebuddy --acp`）、`claude-agent-acp` 与 `codex-acp` 五组预设，并原生支持 Claude Code SDK、Codex `app-server` 以及通用 HTTP+SSE 远程代理。
 - 🛡️ **确定性命令与写入审批门禁**：基于跨平台 Shell 分词（兼容 POSIX `sh`/`bash`/`zsh` 与原生 Windows `powershell`/`pwsh`/`cmd /c`）及 YAML 策略清单对命令和工作区写入做确定性判定，既不绑定操作系统专用沙盒，也不依赖大模型临场猜测。
 - 🧰 **紧凑双面 MCP 与零依赖 CLI**：上游主管侧 MCP 压缩为 **9 项高频原语加 1 项按需发现工具**（每项工具参数声明均小于 `512 B`）；下游执行者侧 MCP 锁定为 **4 项安全边界工具**，低频进度汇报与文件登记转交纯标准库 `dispatchd-cli` 与每任务独立 `0600` 运行期令牌。
-- 🔔 **签名 Webhook 与实时 SSE 事件流**：同时提供实时 SSE 流（`/v1/events`）和带时间戳防重放的 HMAC-SHA256 签名 Webhook（`X-Dispatchd-Signature`），内置重试与重定向阻断，可直接驱动飞书与 Slack 交互审批卡片。
+- 🔔 **签名 Webhook、实时 SSE 与飞书动态进度卡**：提供实时 SSE 流（`/v1/events`）和带时间戳防重放的 HMAC-SHA256 签名 Webhook（`X-Dispatchd-Signature`），并内置可选扩展 `dispatchd[feishu]`（`dispatchd feishu-bridge`）在飞书原地刷新 Card JSON 2.0 进度卡（默认 `push` 模式与 Hermes 零冲突，支持免公网长连接 `interactive` 审批控制）。
 - ♻️ **计划热重启与可靠性基础组件**：`dispatchd serve` 内置退出码 `75` 计划热重启（配合一次性 `dispatchd-restart-pending` 标记）与 `ShutdownWatchdog` 优雅停机兜底，同时提供可复用的 `LivenessWatchdog` 与三家供应商限额重置时间解析模块（`quota_wait`）供宿主按需接入。
 
 ## 📦 安装与一键启动

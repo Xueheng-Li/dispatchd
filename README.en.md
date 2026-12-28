@@ -46,9 +46,7 @@ reliability**:
   **9 primitives + 1 discovery tool** (every tool schema `< 512 B`); downstream
   executor MCP locked to **4 safety-boundary tools**, with low-frequency
   reporting offloaded to a zero-dependency `dispatchd-cli`.
-- 🔔 **Signed webhooks & SSE**: Real-time Server-Sent Events (`/v1/events`)
-  plus timestamped HMAC-SHA256 webhooks (`X-Dispatchd-Signature`) with retry
-  and redirect blocking, ready for interactive Feishu and Slack approval cards.
+- 🔔 **Signed webhooks, SSE & Feishu live progress cards**: Real-time Server-Sent Events (`/v1/events`), timestamped HMAC-SHA256 webhooks (`X-Dispatchd-Signature`) with retry and redirect blocking, plus the optional `dispatchd[feishu]` bridge (`dispatchd feishu-bridge`) for in-place Feishu Card JSON 2.0 progress cards (Hermes-safe `push` default plus zero-public-URL `interactive` WebSocket approval controls).
 - ♻️ **Planned restart & resilience primitives**: Planned hot restarts (exit
   code `75` with one-shot `dispatchd-restart-pending` marker) and
   `ShutdownWatchdog` wired in `dispatchd serve`, plus reusable

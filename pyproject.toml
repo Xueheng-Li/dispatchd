@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dispatchd"
-version = "0.1.1"
+version = "0.2.0"
 description = "Headless multi-agent background task control plane for AI assistants and bots"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [
     { name = "dispatchd Contributors" },
 ]
-keywords = ["acp", "agent", "mcp", "scheduler", "daemon", "multi-agent", "llm"]
+keywords = ["acp", "agent", "mcp", "scheduler", "daemon", "multi-agent", "llm", "feishu"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

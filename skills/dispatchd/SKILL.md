@@ -25,6 +25,8 @@ description: >
 pip install dispatchd
 # 如需 Claude Code SDK 适配器，再安装可选扩展：
 # pip install "dispatchd[claude]"
+# 如需飞书动态进度卡桥接插件（免公网域名），再安装可选扩展：
+# pip install "dispatchd[feishu]"
 
 dispatchd init-config
 ```
@@ -211,6 +213,8 @@ dispatchd answer 1 "采用方案 B" --question-id q-xxxx --version 2
 dispatchd pause 1
 dispatchd resume 1
 dispatchd cancel 1
+# 若已安装 dispatchd[feishu]，可启动飞书动态进度卡桥接（默认 push 模式不抢占 Hermes 长连接）：
+# dispatchd feishu-bridge --env-file ~/.config/dispatchd/feishu.env --mode push
 ```
 
 ## 6. 安全红线与常见排查

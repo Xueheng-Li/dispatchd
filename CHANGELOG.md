@@ -2,6 +2,23 @@
 
 All notable changes to `dispatchd` are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Official optional Feishu live progress card bridge (`dispatchd[feishu]`)**:
+  - Isolated optional dependency (`lark-oapi>=1.4`) under `pip install "dispatchd[feishu]"`; core `dispatchd` remains zero-Feishu-dependency.
+  - Pure public HTTP REST + SSE `/v1/events` client (`DispatchdApiClient`, `DispatchdControlClient`) with bounded inactivity timeouts, clean cancellation, and exponential backoff reconnect across planned exit-75 restarts.
+  - Feishu Card JSON 2.0 renderer (`render_task_card`, `render_overview_card`) with strict `24 KB` UTF-8 budget, secret redaction, live tool trajectory (`task.trace`), elapsed-time heartbeat, and terminal freeze.
+  - Dual operating modes via `dispatchd feishu-bridge`: default Hermes-safe `push` mode (REST-only, zero WebSocket conflict when sharing an App ID with Hermes) and zero-public-URL `interactive` WebSocket callback mode with fail-closed `ALLOWED_FEISHU_USERS` / `ALLOWED_FEISHU_TENANTS` allowlists, atomic callback deduplication, and `gate_version` optimistic locking.
+  - Destination-scoped v2 state persistence (`--state-file`), serialized per-card flush ordering, and setup guide `docs/feishu-cards.md`.
+- **Operator audit passthrough**: `CoreTaskService.answer_approval` and `answer_question` (and HTTP `/approval` / `/answer` routes) accept optional `actor` and `via` attribution, recording Feishu operator `open_id` (`feishu:<open_id>`) and `via="feishu_card"` in the SQLite audit log while remaining backward compatible with custom downstream service overrides.
+
+### Fixed
+- **Fast `followup` terminal refresh**: `FeishuProgressBridge._on_tasks_snapshot` now detects `round`, `finished_at`, `summary`, and `error` changes on terminal tasks so quick multi-round followups never skip card updates.
+- **Interactive WebSocket readiness and supervision**: `LarkWsCardListener.wait_ready()` now verifies survival past its startup grace window (eliminating false-positive readiness on immediate handshake/auth failures), and `FeishuProgressBridge.run()` supervises WS thread liveness with bounded reconnect recovery and explicit failure escalation.
+- **Feishu bridge hardening**: Added thread-safe double-checked locking to `LarkSdkTransport._ensure_sdk`, compact-budget retry on `oversized` responses in `overview` card mode, symlink rejection (`O_NOFOLLOW` / `reject_symlink=True`) for state file persistence, and unified error handling for `--env-file` loading in `dispatchd feishu-bridge`.
+- **Documentation consistency**: Updated `docs/feishu-cards.md`, `README.md`, `README.en.md`, `skills/dispatchd/SKILL.md`, and `MANIFEST.in` to align with the Chinese-default `README.md` / `README.en.md` layout.
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed
