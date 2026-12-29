@@ -13,10 +13,25 @@ import signal
 from typing import Any
 
 from .bridge import FeishuProgressBridge, TaskCardState
-from .cards import card_utf8_bytes, format_duration, render_overview_card, render_task_card, serialize_card_json
+from .cards import (
+    card_utf8_bytes,
+    format_duration,
+    redact_display_secrets,
+    render_overview_card,
+    render_task_card,
+    serialize_card_json,
+)
 from .client import DispatchdApiClient, DispatchdAuthError, DispatchdControlClient, parse_sse_lines
 from .config import BridgeMode, CardMode, FeishuBridgeConfig, FeishuTarget, load_feishu_bridge_config, resolve_feishu_domain
-from .constants import BRAND_NAME, CLI_SUBCOMMAND, DEFAULT_MAX_CARD_BYTES, DEFAULT_THROTTLE_SECONDS, STATUS_META
+from .constants import (
+    BRAND_NAME,
+    CLI_SUBCOMMAND,
+    DEFAULT_MAX_CARD_BYTES,
+    DEFAULT_THROTTLE_SECONDS,
+    STATUS_META,
+    STATUS_VISUALS,
+    StatusVisual,
+)
 from .transport import FeishuCardTransport, LarkSdkTransport, PatchCardResult, SendCardResult, derive_message_uuid
 from .ws_listener import CardActionDispatcher, LarkWsCardListener
 
@@ -39,13 +54,16 @@ __all__ = [
     "LarkWsCardListener",
     "PatchCardResult",
     "STATUS_META",
+    "STATUS_VISUALS",
     "SendCardResult",
+    "StatusVisual",
     "TaskCardState",
     "card_utf8_bytes",
     "derive_message_uuid",
     "format_duration",
     "load_feishu_bridge_config",
     "parse_sse_lines",
+    "redact_display_secrets",
     "render_overview_card",
     "render_task_card",
     "resolve_feishu_domain",

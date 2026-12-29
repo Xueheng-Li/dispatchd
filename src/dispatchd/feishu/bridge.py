@@ -16,14 +16,26 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .._platform import atomic_write_private_text
-from .cards import render_overview_card, render_task_card, serialize_card_json
+from .cards import (
+    extract_pending_question,
+    filter_deliverable_files,
+    filter_visible_trace_nodes,
+    overview_priority,
+    render_overview_card,
+    render_task_card,
+    safe_int,
+    serialize_card_json,
+)
 from .client import DispatchdApiClient, DispatchdControlClient
 from .config import FeishuBridgeConfig
 from .constants import (
     DEFAULT_MAX_IGNORED_TERMINAL,
+    DEFAULT_MAX_OVERVIEW_ITEMS,
     DEFAULT_MAX_TRACE_NODES_PER_TASK,
+    DEFAULT_RECENT_TRACE_LINES,
     MIN_CARD_BYTES,
     TERMINAL_STATUSES,
+    WAITING_GATE_STATUSES,
 )
 from .transport import FeishuCardTransport, LarkSdkTransport
 from .ws_listener import CardActionDispatcher, LarkWsCardListener
@@ -490,7 +502,7 @@ class FeishuProgressBridge:
             self.prune_completed()
             if self.config.card_mode == "overview":
                 if any(str(t.get("status") or "") not in TERMINAL_STATUSES for t in self._overview_tasks.values()):
-                    await self._flush_overview(allow_elapsed_tick=True)
+                    await self._trigger_overview_flush(immediate=False, allow_elapsed_tick=True)
                 continue
             for st in list(self._states.values()):
                 if st.permanent_gone or st.terminal_observed_at is not None or st.message_id is None:
@@ -755,9 +767,9 @@ class FeishuProgressBridge:
                 if not isinstance(raw_node, Mapping) or not raw_node.get("id"):
                     continue
                 nid = str(raw_node["id"])
-                seq_val = int(raw_node.get("seq") or 0)
+                seq_val = safe_int(raw_node.get("seq"), 0)
                 prev = st.trace_nodes.get(nid)
-                if prev is not None and int(prev.get("seq") or 0) > seq_val:
+                if prev is not None and safe_int(prev.get("seq"), 0) > seq_val:
                     continue
                 st.trace_nodes[nid] = dict(raw_node)
                 if seq_val > st.last_trace_seq:
@@ -780,7 +792,7 @@ class FeishuProgressBridge:
     def _trim_trace_nodes(st: TaskCardState) -> None:
         if len(st.trace_nodes) <= DEFAULT_MAX_TRACE_NODES_PER_TASK:
             return
-        ordered = sorted(st.trace_nodes.items(), key=lambda kv: int(kv[1].get("seq") or 0))
+        ordered = sorted(st.trace_nodes.items(), key=lambda kv: safe_int(kv[1].get("seq"), 0))
         st.trace_nodes = dict(ordered[-DEFAULT_MAX_TRACE_NODES_PER_TASK:])
 
     # ── Serialized Throttling & Flushing (Never Cancels Active Transport I/O) ──
@@ -860,10 +872,12 @@ class FeishuProgressBridge:
                 st.flush_in_flight = False
 
     async def _hydrate_if_needed(self, st: TaskCardState, status: str) -> None:
+        pa_raw = st.summary.get("pending_approval")
+        approval_incomplete = not isinstance(pa_raw, Mapping) or not str(pa_raw.get("command") or "").strip()
         need_detail = (
             (status in TERMINAL_STATUSES and not st.terminal_hydrated and st.terminal_hydrate_attempts < _MAX_TERMINAL_HYDRATE_ATTEMPTS)
             or status == "waiting_answer"
-            or (status == "waiting_approval" and not isinstance(st.summary.get("pending_approval"), Mapping))
+            or (status == "waiting_approval" and approval_incomplete)
             or st.summary.get("seq") is None
         )
         if need_detail:
@@ -881,6 +895,7 @@ class FeishuProgressBridge:
                         "round",
                         "executor",
                         "model",
+                        "eta_minutes",
                         "started_at",
                         "finished_at",
                         "progress",
@@ -907,7 +922,7 @@ class FeishuProgressBridge:
                     max_seq = since
                     for n in nodes:
                         if n.get("id"):
-                            n_seq = int(n.get("seq") or 0)
+                            n_seq = safe_int(n.get("seq"), 0)
                             st.trace_nodes[str(n["id"])] = n
                             if n_seq > max_seq:
                                 max_seq = n_seq
@@ -923,29 +938,71 @@ class FeishuProgressBridge:
     @staticmethod
     def _fingerprint(st: TaskCardState) -> str:
         s = st.summary
+        visible_trace = filter_visible_trace_nodes(list(st.trace_nodes.values()))
+        trace_cap = max(10, DEFAULT_RECENT_TRACE_LINES)
         trace_sig = [
-            (str(n.get("id") or ""), int(n.get("seq") or 0), str(n.get("status") or ""))
-            for n in sorted(st.trace_nodes.values(), key=lambda x: int(x.get("seq") or 0))[-10:]
+            (
+                str(n.get("id") or ""),
+                safe_int(n.get("seq"), 0),
+                str(n.get("status") or ""),
+                str(n.get("tool") or n.get("cls") or n.get("kind") or ""),
+                str(n.get("title") or n.get("args") or "")[:120],
+                n.get("started_at"),
+                n.get("ended_at"),
+            )
+            for n in visible_trace[-trace_cap:]
         ]
-        detail_files = len((st.detail or {}).get("files") or []) if isinstance(st.detail, Mapping) else 0
-        detail_qs = len((st.detail or {}).get("questions") or []) if isinstance(st.detail, Mapping) else 0
+        steps_sig: list[tuple[Any, ...]] = []
+        if not visible_trace and isinstance(st.detail, Mapping):
+            raw_steps = st.detail.get("steps")
+            if isinstance(raw_steps, list):
+                flat_steps: list[Mapping[str, Any]] = []
+                for step in raw_steps:
+                    if not isinstance(step, Mapping):
+                        continue
+                    flat_steps.append(step)
+                    ch_list = step.get("children")
+                    if isinstance(ch_list, list):
+                        flat_steps.extend(ch for ch in ch_list if isinstance(ch, Mapping))
+                steps_sig = [
+                    (
+                        str(step.get("name") or step.get("kind") or ""),
+                        str(step.get("status") or ""),
+                        str(step.get("detail") or "")[:80],
+                        step.get("duration"),
+                    )
+                    for step in flat_steps[-trace_cap:]
+                ]
+        deliverables = filter_deliverable_files(st.detail)
+        detail_files_sig = {
+            "count": len(deliverables),
+            "items": [
+                (str(f.get("name") or ""), str(f.get("description") or ""))
+                for f in deliverables[:16]
+            ],
+        }
+        pq = extract_pending_question(s, st.detail)
         key_obj = {
+            "seq": s.get("seq"),
             "status": s.get("status"),
             "round": s.get("round"),
+            "started_at": s.get("started_at"),
             "finished_at": s.get("finished_at"),
             "title": s.get("title"),
             "executor": s.get("executor"),
             "model": s.get("model"),
+            "eta_minutes": s.get("eta_minutes"),
             "queue_position": s.get("queue_position"),
             "progress": s.get("progress"),
             "pending_approval": s.get("pending_approval"),
-            "pending_question": s.get("pending_question"),
+            "pending_question": pq,
             "summary": s.get("summary"),
             "error": s.get("error"),
+            "trace_total": len(visible_trace),
             "trace": trace_sig,
+            "steps": steps_sig,
             "changes": st.changes_summary,
-            "files": detail_files,
-            "qs": detail_qs,
+            "files": detail_files_sig,
         }
         return json.dumps(key_obj, ensure_ascii=False, sort_keys=True, default=str)
 
@@ -1088,18 +1145,37 @@ class FeishuProgressBridge:
                     logger.error("Feishu auth/scope error detected; halting outbound card updates")
 
     # ── Overview Card Mode ──
+    @staticmethod
+    def _overview_sort_key(item: Mapping[str, Any]) -> tuple[int, int]:
+        return (overview_priority(item), -safe_int(item.get("seq"), 0))
+
     def _overview_fingerprint(self, ordered: list[dict[str, Any]]) -> str:
-        compact = [
-            {
-                "task_id": t.get("task_id"),
-                "seq": t.get("seq"),
-                "title": t.get("title"),
-                "status": t.get("status"),
-                "executor": t.get("executor"),
-                "progress": t.get("progress"),
-            }
-            for t in ordered[:20]
-        ]
+        active_cnt = sum(1 for t in ordered if str(t.get("status") or "") not in TERMINAL_STATUSES)
+        waiting_cnt = sum(1 for t in ordered if str(t.get("status") or "") in WAITING_GATE_STATUSES)
+        finished_cnt = len(ordered) - active_cnt
+        cap = max(20, DEFAULT_MAX_OVERVIEW_ITEMS)
+        compact = {
+            "counts": [len(ordered), active_cnt, waiting_cnt, finished_cnt],
+            "items": [
+                {
+                    "task_id": t.get("task_id"),
+                    "seq": t.get("seq"),
+                    "title": t.get("title"),
+                    "status": t.get("status"),
+                    "executor": t.get("executor"),
+                    "model": t.get("model"),
+                    "queue_position": t.get("queue_position"),
+                    "started_at": t.get("started_at"),
+                    "finished_at": t.get("finished_at"),
+                    "progress": t.get("progress"),
+                    "pending_approval": t.get("pending_approval"),
+                    "pending_question": extract_pending_question(t, None),
+                    "summary": t.get("summary"),
+                    "error": t.get("error"),
+                }
+                for t in ordered[:cap]
+            ],
+        }
         return json.dumps(compact, ensure_ascii=False, sort_keys=True, default=str)
 
     async def _handle_overview_snapshot(self, items: list[dict[str, Any]], *, first_snapshot: bool) -> None:
@@ -1141,13 +1217,7 @@ class FeishuProgressBridge:
         if self.auth_halted:
             return
         if self._overview_message_id is not None and not immediate:
-            ordered = sorted(
-                self._overview_tasks.values(),
-                key=lambda x: (
-                    1 if str(x.get("status") or "") in TERMINAL_STATUSES else 0,
-                    -int(x.get("seq") or 0),
-                ),
-            )
+            ordered = sorted(self._overview_tasks.values(), key=self._overview_sort_key)
             if self._overview_fingerprint(ordered) == self._overview_last_fingerprint:
                 self.patches_skipped_dedupe += 1
                 return
@@ -1178,40 +1248,63 @@ class FeishuProgressBridge:
 
         self._overview_timer_task = asyncio.create_task(_sleep_then_flush(), name="feishu-overview-timer")
 
-    async def _trigger_overview_flush(self, *, immediate: bool) -> None:
+    async def _trigger_overview_flush(
+        self,
+        *,
+        immediate: bool,
+        allow_elapsed_tick: bool = False,
+    ) -> None:
         del immediate
         if self._overview_in_flight:
             self._overview_resync_needed = True
             return
         async with self._overview_lock:
             self._overview_in_flight = True
+            cur_tick = allow_elapsed_tick
             try:
                 while True:
                     self._overview_resync_needed = False
-                    await self._flush_overview_locked(allow_elapsed_tick=False)
+                    await self._flush_overview_locked(allow_elapsed_tick=cur_tick)
                     if not self._overview_resync_needed or self._stop_event.is_set() or self.auth_halted:
                         break
+                    cur_tick = False
             finally:
                 self._overview_in_flight = False
 
     async def _flush_overview(self, *, allow_elapsed_tick: bool = False) -> None:
-        async with self._overview_lock:
-            self._overview_in_flight = True
+        await self._trigger_overview_flush(immediate=False, allow_elapsed_tick=allow_elapsed_tick)
+
+    async def _hydrate_overview_questions(self, ordered: list[dict[str, Any]]) -> None:
+        """Populate pending_question for waiting_answer tasks when connected to legacy servers."""
+        hydrated = 0
+        for item in ordered[:DEFAULT_MAX_OVERVIEW_ITEMS]:
+            if hydrated >= 3:
+                break
+            if str(item.get("status") or "") != "waiting_answer":
+                continue
+            if extract_pending_question(item, None) is not None:
+                continue
+            tid = str(item.get("task_id") or "").strip()
+            if not tid:
+                continue
+            hydrated += 1
             try:
-                await self._flush_overview_locked(allow_elapsed_tick=allow_elapsed_tick)
-            finally:
-                self._overview_in_flight = False
+                detail = await self.api_client.get_task(tid)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("overview question hydration skipped for %s: %s", tid, exc)
+                continue
+            if detail:
+                pq = extract_pending_question(item, detail)
+                if pq is not None:
+                    item["pending_question"] = pq
+                    if tid in self._overview_tasks:
+                        self._overview_tasks[tid]["pending_question"] = pq
 
     async def _flush_overview_locked(self, *, allow_elapsed_tick: bool = False) -> None:
         if self.auth_halted:
             return
-        ordered = sorted(
-            self._overview_tasks.values(),
-            key=lambda x: (
-                1 if str(x.get("status") or "") in TERMINAL_STATUSES else 0,
-                -int(x.get("seq") or 0),
-            ),
-        )
+        ordered = sorted(self._overview_tasks.values(), key=self._overview_sort_key)
+        await self._hydrate_overview_questions(ordered)
         fp = self._overview_fingerprint(ordered)
         if self._overview_message_id is not None and not allow_elapsed_tick and fp == self._overview_last_fingerprint:
             self.patches_skipped_dedupe += 1

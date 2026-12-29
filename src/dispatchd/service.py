@@ -556,6 +556,9 @@ class CoreTaskService(TaskQueue):
             d.update(dep_view)
         if isinstance(t.pending_approval, dict):
             d["pending_approval"] = dict(t.pending_approval)
+        pq = self._pending_q(t)
+        if isinstance(pq, dict):
+            d["pending_question"] = dict(pq)
         return d
 
     def _list_sync(self, *, include_finished: bool = True, finished_limit: int = 50) -> list[dict[str, Any]]:
@@ -1022,9 +1025,12 @@ class CoreTaskService(TaskQueue):
         if not isinstance(t.native, dict):
             t.native = {}
         t.native["gate_version"] = ver
+        scrubbed_cmd = self.scrub_text(command)
         req = {
             "approval_id": aid,
-            "command": self.scrub_text(command)[:500],
+            "command": scrubbed_cmd[:500],
+            "command_truncated": len(scrubbed_cmd) > 500,
+            "command_length": len(scrubbed_cmd),
             "reason": dec.reason,
             "must_escalate": dec.must_escalate,
             "gate_version": ver,
