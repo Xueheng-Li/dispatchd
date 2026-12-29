@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from .._platform import WindowsJobObject, create_process_job, is_windows, resolve_executable, subprocess_creation_flags
 from ..approval import _cmd_head, unwrap_shell_command
 from ..protocols import ApprovalDecision, ApprovalPolicy
@@ -350,7 +351,7 @@ class CodexAppServerAdapter:
             await self.call(
                 "initialize",
                 {
-                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": "0.2.1"},
+                    "clientInfo": {"name": "dispatchd", "title": "dispatchd", "version": __version__},
                     "capabilities": {"experimentalApi": True},
                 },
                 timeout=60.0,

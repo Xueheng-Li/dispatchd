@@ -14,6 +14,7 @@ import aiohttp
 from aiohttp import web
 import pytest
 
+from dispatchd import __version__
 from dispatchd.adapters.claude import ClaudeCodeAdapter, ClaudeCodeConfig, write_mcp_config
 from dispatchd.adapters.codex import CodexAppServerAdapter, CodexConfig, strip_shell, turn_policy
 from dispatchd.adapters.http_agent import HttpAgentAdapter, HttpAgentConfig, parse_sse_lines
@@ -28,6 +29,7 @@ def send(obj):
     sys.stdout.flush()
 
 thread_has_model = None
+init_client_version = None
 
 for line in sys.stdin:
     line = line.strip()
@@ -38,6 +40,7 @@ for line in sys.stdin:
     meth = msg.get("method", "")
     params = msg.get("params") or {}
     if meth == "initialize":
+        init_client_version = (params.get("clientInfo") or {}).get("version")
         send({"id": rid, "result": {"ok": True}})
     elif meth == "account/read":
         send({"id": rid, "result": {"account": {"type": "chatgpt", "planType": "pro"}}})
@@ -45,7 +48,7 @@ for line in sys.stdin:
         thread_has_model = "model" in params
         send({"id": rid, "result": {"thread": {"id": "thr-001", "model": "server-default-model"}}})
     elif meth == "turn/start":
-        turn_meta = f"tm={thread_has_model}/m={'model' in params}/e={'effort' in params}"
+        turn_meta = f"v={init_client_version}/tm={thread_has_model}/m={'model' in params}/e={'effort' in params}"
         send({"id": rid, "result": {"turn": {"id": "turn-1"}}})
         send({"method": "turn/started", "params": {"threadId": "thr-001", "turn": {"id": "turn-1"}}})
         send({
@@ -182,7 +185,7 @@ async def test_codex_app_server_adapter_e2e(tmp_path: Path) -> None:
                 res = ev
                 break
         assert res is not None and res["subtype"] == "success"
-        assert res["result"] == "codex:accept/decline:tm=False/m=False/e=False"
+        assert res["result"] == f"codex:accept/decline:v={__version__}/tm=False/m=False/e=False"
         await adapter.set_model("   ")
         assert adapter.model is None
         await adapter.set_model("  next-model  ")
@@ -265,3 +268,12 @@ async def test_http_agent_adapter_e2e_sse_steer_and_approval() -> None:
 def test_parse_sse_lines() -> None:
     ev = parse_sse_lines(["id: 7", "event: run.completed", 'data: {"output":"ok"}'])
     assert ev == {"output": "ok", "event": "run.completed", "id": "7"}
+
+
+def test_pyproject_and_package_version_in_sync() -> None:
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    if pyproject.is_file():
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+        assert data["project"]["version"] == __version__

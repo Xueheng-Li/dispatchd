@@ -1,17 +1,57 @@
 name: Publish to PyPI
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "templates/**"
+      - "skills/**"
+      - "MANIFEST.in"
   release:
-    types: [published]
+    types:
+      - published
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump when pyproject.toml version already exists on PyPI"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - none
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build distribution
+    name: Verify, version, and build
+    if: >-
+      github.event_name != 'push' || (
+        github.actor != 'github-actions[bot]' &&
+        github.event.head_commit.author.name != 'github-actions[bot]' &&
+        github.event.head_commit.committer.name != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip release]') &&
+        !contains(github.event.head_commit.message, '[skip ci]')
+      )
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_publish: ${{ steps.version.outputs.should_publish }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      release_sha: ${{ steps.release_meta.outputs.release_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,18 +60,214 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build and test tools
-        run: python -m pip install --upgrade pip build twine pytest pytest-asyncio httpx
-      - name: Install package and verify tests
+        run: python -m pip install --upgrade pip "setuptools>=77.0.3" build twine packaging
+      - name: Install package and verify full test suite
         run: |
-          python -m pip install -e .
+          python -m pip install -e ".[dev,feishu]"
           pytest -q
       - name: Run privacy scan
         run: python scripts/privacy_scan.py --repo . --check-git
-      - name: Build sdist and wheel
-        run: python -m build --outdir dist/
-      - name: Validate distribution metadata
-        run: twine check --strict dist/*
+
+      - name: Resolve and bump package version
+        id: version
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+          from packaging.version import InvalidVersion, Version
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          git_ref = os.environ["GITHUB_REF"]
+          bump_mode = (os.environ.get("INPUT_BUMP") or "patch").strip().lower()
+          if event_name == "push":
+              bump_mode = "patch"
+
+          pyproject_path = Path("pyproject.toml")
+          init_path = Path("src/dispatchd/__init__.py")
+          pyproject_text = pyproject_path.read_text(encoding="utf-8")
+          pyproject_data = tomllib.loads(pyproject_text)
+          pkg_name = str(pyproject_data["project"]["name"]).strip()
+          local_version_str = str(pyproject_data["project"]["version"]).strip()
+          local_ver = Version(local_version_str)
+
+          init_text = init_path.read_text(encoding="utf-8")
+          init_match = re.search(r'^__version__\s*=\s*"([^"]+)"\s*$', init_text, flags=re.M)
+          if not init_match:
+              raise SystemExit("Could not locate __version__ in src/dispatchd/__init__.py")
+          init_version_str = init_match.group(1).strip()
+
+          pypi_url = f"https://pypi.org/pypi/{pkg_name}/json"
+          published_strs: set[str] = set()
+          last_err: Exception | None = None
+          for attempt in range(1, 4):
+              try:
+                  req = urllib.request.Request(
+                      pypi_url,
+                      headers={"User-Agent": f"{pkg_name}-ci-release/1.0"},
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                  releases = payload.get("releases") or {}
+                  if isinstance(releases, dict):
+                      published_strs = {str(k).strip() for k in releases.keys() if str(k).strip()}
+                  last_err = None
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404:
+                      published_strs = set()
+                      last_err = None
+                      break
+                  last_err = exc
+              except Exception as exc:
+                  last_err = exc
+              if attempt < 3:
+                  time.sleep(attempt * 3)
+
+          if last_err is not None:
+              raise SystemExit(f"Failed to query PyPI metadata at {pypi_url}: {last_err}")
+
+          published_vers: set[Version] = set()
+          for vs in published_strs:
+              try:
+                  published_vers.add(Version(vs))
+              except InvalidVersion:
+                  pass
+          latest_pypi_ver = max(published_vers) if published_vers else None
+
+          print(f"Event: {event_name}, Ref: {git_ref}, Bump mode: {bump_mode}")
+          print(f"Local version: pyproject.toml={local_version_str}, __init__.py={init_version_str}")
+          print(f"Latest PyPI version: {latest_pypi_ver or '<none>'} (total releases: {len(published_vers)})")
+
+          should_publish = True
+          need_commit = False
+          target_version = local_version_str
+
+          already_on_or_behind_pypi = (local_ver in published_vers) or (
+              latest_pypi_ver is not None and local_ver <= latest_pypi_ver
+          )
+
+          if event_name == "release":
+              if local_version_str != init_version_str:
+                  raise SystemExit(
+                      f"Version mismatch on release ref: pyproject.toml={local_version_str} vs __init__.py={init_version_str}"
+                  )
+              if local_ver in published_vers:
+                  print(f"Version {local_version_str} is already published on PyPI; skipping idempotently.")
+                  should_publish = False
+          elif already_on_or_behind_pypi:
+              if bump_mode == "none":
+                  print(f"Version {local_version_str} is already on/behind PyPI and bump=none; skipping.")
+                  should_publish = False
+              else:
+                  if git_ref != "refs/heads/main":
+                      raise SystemExit(f"Refusing to auto-bump version outside refs/heads/main (got {git_ref})")
+                  base_ver = max(local_ver, latest_pypi_ver) if latest_pypi_ver is not None else local_ver
+                  rel = list(base_ver.release)
+                  while len(rel) < 3:
+                      rel.append(0)
+                  major, minor, patch = rel[0], rel[1], rel[2]
+                  if bump_mode == "major":
+                      major, minor, patch = major + 1, 0, 0
+                  elif bump_mode == "minor":
+                      minor, patch = minor + 1, 0
+                  else:
+                      patch += 1
+                  while Version(f"{major}.{minor}.{patch}") in published_vers:
+                      patch += 1
+                  target_version = f"{major}.{minor}.{patch}"
+                  need_commit = True
+          else:
+              if init_version_str != local_version_str:
+                  if git_ref != "refs/heads/main":
+                      raise SystemExit(
+                          f"Version mismatch outside main: pyproject.toml={local_version_str} vs __init__.py={init_version_str}"
+                      )
+                  need_commit = True
+
+          if should_publish and need_commit:
+              lines = pyproject_text.splitlines(keepends=True)
+              in_project = False
+              replaced_toml = False
+              new_lines: list[str] = []
+              for line in lines:
+                  stripped = line.strip()
+                  if stripped.startswith("[") and stripped.endswith("]"):
+                      in_project = (stripped == "[project]")
+                  if in_project and not replaced_toml and re.match(r'^version\s*=\s*"[^"]+"', line):
+                      line = re.sub(r'^(version\s*=\s*)"[^"]+"', rf'\g<1>"{target_version}"', line, count=1)
+                      replaced_toml = True
+                  new_lines.append(line)
+              if not replaced_toml:
+                  raise SystemExit("Could not locate [project].version in pyproject.toml")
+              updated_toml = "".join(new_lines)
+              if tomllib.loads(updated_toml)["project"]["version"] != target_version:
+                  raise SystemExit("Verification failed after updating pyproject.toml")
+              pyproject_path.write_text(updated_toml, encoding="utf-8")
+
+              updated_init, init_count = re.subn(
+                  r'^(__version__\s*=\s*)"[^"]+"',
+                  rf'\g<1>"{target_version}"',
+                  init_text,
+                  count=1,
+                  flags=re.M,
+              )
+              if init_count != 1:
+                  raise SystemExit("Could not update __version__ in src/dispatchd/__init__.py")
+              init_path.write_text(updated_init, encoding="utf-8")
+              print(f"Bumped version to {target_version} in pyproject.toml and src/dispatchd/__init__.py")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"should_publish={'true' if should_publish else 'false'}\n")
+              fh.write(f"need_commit={'true' if need_commit else 'false'}\n")
+              fh.write(f"version={target_version}\n")
+              fh.write(f"tag=v{target_version}\n")
+          PY
+
+      - name: Verify bumped version and build distributions
+        if: steps.version.outputs.should_publish == 'true'
+        env:
+          TARGET_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${{ steps.version.outputs.need_commit }}" = "true" ]; then
+            python -m pip install --no-deps --no-build-isolation -e .
+            python -c "import dispatchd, os; assert dispatchd.__version__ == os.environ['TARGET_VERSION'], dispatchd.__version__"
+            dispatchd --version | grep -F "$TARGET_VERSION"
+            python scripts/privacy_scan.py --repo .
+          fi
+          rm -rf dist
+          python -m build --outdir dist/
+          twine check --strict dist/*
+          test -f "dist/dispatchd-${TARGET_VERSION}-py3-none-any.whl"
+          test -f "dist/dispatchd-${TARGET_VERSION}.tar.gz"
+
+      - name: Commit and push version bump to main
+        if: steps.version.outputs.should_publish == 'true' && steps.version.outputs.need_commit == 'true'
+        env:
+          TARGET_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pyproject.toml src/dispatchd/__init__.py
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to ${TARGET_VERSION} [skip ci]"
+            git push origin HEAD:refs/heads/main
+          fi
+
+      - name: Record release commit SHA
+        id: release_meta
+        if: steps.version.outputs.should_publish == 'true'
+        run: echo "release_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Upload distribution artifacts
+        if: steps.version.outputs.should_publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions
@@ -40,6 +276,7 @@ jobs:
   pypi-publish:
     name: Upload release to PyPI
     needs: [build]
+    if: needs.build.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -54,3 +291,28 @@ jobs:
           path: dist/
       - name: Publish package distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build, pypi-publish]
+    if: needs.build.outputs.should_publish == 'true' && github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          TARGET_SHA: ${{ needs.build.outputs.release_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; skipping."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --target "$TARGET_SHA" \
+            --title "dispatchd ${TAG}" \
+            --generate-notes
